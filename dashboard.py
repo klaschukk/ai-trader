@@ -3,6 +3,7 @@
 import fcntl
 import json
 import select
+import sqlite3
 import sys
 import termios
 import threading
@@ -229,8 +230,14 @@ def log_panel(con, limit):
     return tb
 
 
+def read_db():
+    con = sqlite3.connect(f"file:{trader.DB}?mode=ro", uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    return con
+
+
 def render(market, size):
-    con = trader.db()
+    con = read_db()
     snap = market.snap
     first = con.execute("SELECT MIN(ts) FROM equity").fetchone()[0]
     rows = trader.bot_stats(con, snap["bid"] if snap else None)
@@ -286,7 +293,10 @@ def main():
             tty.setcbreak(fd)
         with Live(screen=True, auto_refresh=False) as live:
             while True:
-                live.update(render(market, live.console.size), refresh=True)
+                try:
+                    live.update(render(market, live.console.size), refresh=True)
+                except sqlite3.Error:
+                    pass  # a tick is mid-write: keep the last frame, retry next second
                 if old and select.select([sys.stdin], [], [], 1)[0]:
                     if sys.stdin.read(1).lower() == "q":
                         break

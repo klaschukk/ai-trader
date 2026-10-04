@@ -119,8 +119,9 @@ def market_snapshot():
 
 def db():
     DB.parent.mkdir(exist_ok=True)
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(DB, timeout=30)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")   # the live dashboard reads while a tick writes
     con.executescript("""
     CREATE TABLE IF NOT EXISTS bots(name TEXT PRIMARY KEY, cash REAL, qty REAL, entry REAL,
         stop REAL, tp REAL, entry_ts INTEGER, day TEXT, day_equity REAL, entries_today INTEGER,
@@ -134,6 +135,7 @@ def db():
     for b in BOTS:
         con.execute("INSERT OR IGNORE INTO bots VALUES(?,?,0,0,0,0,0,'',?,0,0)",
                     (b, START_CASH, START_CASH))
+    con.commit()   # don't hold the write lock through the slow LLM calls
     return con
 
 
