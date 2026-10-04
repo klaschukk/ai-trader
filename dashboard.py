@@ -218,10 +218,9 @@ def gate_panel(rows, con):
         err = trader.llm_errors(con, name)
         t = Text(f"{name:7}", style=f"bold {BOT_COLOR[name]}")
         t.append(" GO " if ok_all else " NOT YET ", style="bold black on green3" if ok_all else "bold white on red3")
-        t.append_text(Text.assemble(("  chk ", "grey50"), (str(sum(acts.values())), "white"),
-                                    (" buy ", "grey50"), (str(acts.get("buy", 0)), "green3"),
-                                    (" sell ", "grey50"), (str(acts.get("sell", 0)), "red1"),
-                                    (" err ", "grey50"), (str(err), "bold red1" if err else "grey50")))
+        t.append_text(Text.assemble(("  ", ""), (str(sum(acts.values())), "white"), (" chk  ", "grey50"),
+                                    (f"{acts.get('buy', 0)}↑ ", "green3"), (f"{acts.get('sell', 0)}↓", "red1"),
+                                    (f"  {err} err" if err else "", "bold red1")))
         lines.append(t)
         t = Text("  ")
         for label, _, ok in checks:
