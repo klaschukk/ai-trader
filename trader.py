@@ -11,6 +11,7 @@ real Binance fees and pessimistic fills:
 
 Usage:  trader.py tick      (run every 15 min from cron)
         trader.py report    (stats + go/no-go check)
+        trader.py live check|status|panic|reset   (real-money mirror, see live.py)
         ./watch             (live dashboard, see dashboard.py)
 """
 import glob
@@ -25,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+
+import live
 
 SYMBOL = "BTCUSDT"
 START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned real stake
@@ -307,6 +310,7 @@ def tick():
     now = int(time.time())
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    decisions = {}
     for name in BOTS:
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
         check_exits(con, bot, snap["candles"], now)
@@ -346,6 +350,7 @@ def tick():
             if not sell(con, bot, snap["bid"], d.get("reason", ""), now):
                 action = "hold"
 
+        decisions[name] = d
         con.execute("INSERT INTO decisions(ts,bot,action,detail,features) VALUES(?,?,?,?,?)",
                     (now, name, action, json.dumps(d, ensure_ascii=False),
                      json.dumps(f) if name in LLM_BOTS else None))
@@ -356,6 +361,19 @@ def tick():
         con.commit()
         print(f"{datetime.now(timezone.utc):%m-%d %H:%M} {name:6} {action:4} {d.get('reason', '')[:90]}"
               + (f" [blocked: {d['blocked']}]" if d.get("blocked") else ""))
+
+
+    cfg = live.load_env()
+    if cfg["LIVE_ENABLED"] == "1":
+        follow = cfg["LIVE_FOLLOW"]
+        lv = live.Live(con, cfg)
+        try:
+            msg = lv.sync(con.execute("SELECT * FROM bots WHERE name=?", (follow,)).fetchone(),
+                          decisions.get(follow, {}), f["price"], now)
+        except Exception as e:  # the paper experiment must keep running whatever the exchange does
+            msg = f"ERROR {type(e).__name__}: {str(e)[:200]}"
+            lv.event("error", note=msg)
+        print(f"{datetime.now(timezone.utc):%m-%d %H:%M} live   {msg}")
 
 
 # ---------------------------------------------------------------- report
@@ -423,4 +441,8 @@ def report():
 
 
 if __name__ == "__main__":
-    {"tick": tick, "report": report}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: print(__doc__))()
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "live":
+        live.cli(db(), sys.argv[2:])
+    else:
+        {"tick": tick, "report": report}.get(cmd, lambda: print(__doc__))()

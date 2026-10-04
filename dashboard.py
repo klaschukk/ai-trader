@@ -118,7 +118,24 @@ def tick_running():
         return True
 
 
-def header(snap, first_ts, err, last_ts):
+def live_status(con):
+    try:
+        row = con.execute("SELECT v FROM live_state WHERE k='last'").fetchone()
+        disabled = con.execute("SELECT v FROM live_state WHERE k='disabled'").fetchone()
+    except sqlite3.Error:
+        row = disabled = None
+    if not row:
+        return Text("○ real money off", style="grey50")
+    last = json.loads(row[0])
+    t = Text(f"● {last['mode']} {last['exchange']} ", style="bold green3" if last["mode"] == "REAL" else "bold #ffd75f")
+    t.append(f"{last['equity']:.2f} €  ", style="bold white")
+    t.append_text(pct((last["equity"] / last["start"] - 1) * 100))
+    if disabled and json.loads(disabled[0]):
+        t.append(" DISABLED", style="bold white on red3")
+    return t
+
+
+def header(snap, first_ts, err, last_ts, live_line):
     now = time.time()
     t = Text()
     t.append(" ◆ AI TRADER ", style="bold black on #87afff")
@@ -135,6 +152,8 @@ def header(snap, first_ts, err, last_ts):
         t.append(f"next AI move {left // 60:02d}:{left % 60:02d}", style="bold bright_cyan")
     if snap:
         t.append(f"   session {snap['features']['session_utc']}", style="grey62")
+    t.append("   ")
+    t.append_text(live_line)
     if first_ts:
         t.append(f"   running {(now - first_ts) / 3600:.1f} h", style="grey50")
     if last_ts and now - last_ts > 20 * 60:
@@ -261,7 +280,7 @@ def render(market, size):
     gates = panel(gate_panel(rows, con), "go / no-go for real money", "#ffd75f")
 
     root = Layout()
-    root.split_column(Layout(header(snap, first, market.error, last), size=3), Layout(name="body"))
+    root.split_column(Layout(header(snap, first, market.error, last, live_status(con)), size=3), Layout(name="body"))
     if size.width < 140:  # laptop-sized terminal: one column, flow and gate side by side
         chart_h = max(4, min(8, size.height - 34))
         chart = panel(Chart(closes, chart_h), "BTC · last 4h · 1m candles")
