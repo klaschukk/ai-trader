@@ -28,7 +28,7 @@ import requests
 
 SYMBOL = "BTCUSDT"
 START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned real stake
-FEE = 0.001                # Binance spot taker fee, 0.1% per side
+FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
 LLM_BOTS = {"haiku": "haiku", "sonnet": "sonnet"}   # bot name -> claude model
@@ -93,6 +93,8 @@ def market_snapshot():
     ask_q = sum(float(q) for _, q in book["asks"])
     bid, ask = float(bt["bidPrice"]), float(bt["askPrice"])
     hour = datetime.now(timezone.utc).hour
+    high24 = max(float(k[2]) for k in k1h[-24:])
+    low24 = min(float(k[3]) for k in k1h[-24:])
 
     features = {
         "price": price,
@@ -108,10 +110,17 @@ def market_snapshot():
         "price_vs_vwap_4h_pct": round((price / vwap - 1) * 100, 3),
         "volatility_1h_pct": round(vol_1h, 3),
         "book_imbalance_top20": round((bid_q - ask_q) / (bid_q + ask_q), 3),
+        "pct_below_24h_high": round((high24 / price - 1) * 100, 3),
+        "pct_above_24h_low": round((price / low24 - 1) * 100, 3),
         "session_utc": session_name(hour),
         "utc_hour": hour,
         "last_8h_closes_hourly": [round(float(k[4])) for k in k1h[-8:]],
     }
+    try:
+        fng = requests.get("https://api.alternative.me/fng/?limit=1", timeout=10).json()["data"][0]
+        features["fear_greed_index"] = f"{fng['value']} ({fng['value_classification']})"
+    except Exception:
+        pass  # optional context, never block a tick on it
     return {"bid": bid, "ask": ask, "candles": k1, "features": features, "vwap": vwap}
 
 
@@ -221,18 +230,29 @@ def random_decision(holding):
 
 LLM_SYSTEM = """You are the decision engine of a small crypto paper-trading bot.
 Market: BTCUSDT spot, long-only (you can only buy, sell what you hold, or wait).
-Every trade costs 0.1% fee per side plus spread/slippage, so a round trip costs ~0.25%.
+Every trade costs {FEE_PCT}% fee per side plus spread/slippage, so a round trip costs ~{RT_PCT}%.
 Small edges get eaten by fees: only trade when you expect a move clearly larger than that.
 Waiting is a valid and often correct decision.
 You get market features computed from the last 4 hours of 1-minute Binance data:
 returns, volume vs average, taker buy ratio (share of volume from aggressive buyers),
 trade count vs average, distance from 4h VWAP, 1h volatility, order book imbalance
-(-1 = all asks, +1 = all bids in the top 20 levels), and the current UTC session.
+(-1 = all asks, +1 = all bids in the top 20 levels), distance from the 24h high/low,
+the crypto Fear & Greed index, and the current UTC session.
 Reply with ONLY a JSON object, no prose, no code fences:
 {"action": "buy"|"sell"|"hold", "size": 0.25|0.5|1.0, "stop_pct": number, "take_profit_pct": number,
  "confidence": 0..1, "reason": "one short sentence in Russian"}
 size/stop_pct/take_profit_pct matter only for buy. stop_pct is the stop-loss distance in percent
 below entry and is mandatory for buys (max 3)."""
+
+
+def llm_system():
+    return (LLM_SYSTEM.replace("{FEE_PCT}", f"{FEE * 100:g}")
+            .replace("{RT_PCT}", f"{(FEE + SLIP) * 200 + 0.02:.2f}"))
+
+
+def llm_errors(con, name):
+    return con.execute("SELECT COUNT(*) FROM decisions WHERE bot=? AND (detail LIKE '%LLM error%' "
+                       "OR detail LIKE '%bad LLM output%')", (name,)).fetchone()[0]
 
 
 def claude_bin():
@@ -260,7 +280,7 @@ def llm_decision(con, bot, f, now):
     }
     prompt = json.dumps({"market": f, "my_account": state}, ensure_ascii=False)
     cmd = [claude_bin(), "-p", prompt, "--model", LLM_BOTS[bot["name"]], "--tools", "",
-           "--system-prompt", LLM_SYSTEM, "--no-session-persistence", "--output-format", "json"]
+           "--system-prompt", llm_system(), "--no-session-persistence", "--output-format", "json"]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=LLM_TIMEOUT, cwd=ROOT)
         text = json.loads(out.stdout)["result"]
@@ -393,6 +413,9 @@ def report():
         for _, label, ok in checks:
             print(f"  [{'x' if ok else ' '}] {label}")
         print("  => " + ("GO (start with 20, not more)" if all(ok for *_, ok in checks) else "NOT YET"))
+        acts = dict(con.execute("SELECT action, COUNT(*) FROM decisions WHERE bot=? GROUP BY action", (name,)).fetchall())
+        print(f"  activity: {sum(acts.values())} checks, buy {acts.get('buy', 0)}, sell {acts.get('sell', 0)}, "
+              f"wait {acts.get('hold', 0)}, LLM errors {llm_errors(con, name)}")
         print(f"  last {name} decisions:")
         for r in con.execute("SELECT ts, action, detail FROM decisions WHERE bot=? ORDER BY id DESC LIMIT 6", (name,)):
             reason = json.loads(r["detail"]).get("reason", "")

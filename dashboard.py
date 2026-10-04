@@ -118,7 +118,7 @@ def tick_running():
         return True
 
 
-def header(snap, first_ts, err):
+def header(snap, first_ts, err, last_ts):
     now = time.time()
     t = Text()
     t.append(" ◆ AI TRADER ", style="bold black on #87afff")
@@ -137,6 +137,8 @@ def header(snap, first_ts, err):
         t.append(f"   session {snap['features']['session_utc']}", style="grey62")
     if first_ts:
         t.append(f"   running {(now - first_ts) / 3600:.1f} h", style="grey50")
+    if last_ts and now - last_ts > 20 * 60:
+        t.append(f"   ⚠ bot stalled, last move {int((now - last_ts) / 60)}m ago", style="bold red1")
     if err:
         t.append(f"   ⚠ market offline ({err})", style="bold red1")
     t.append(f"   {datetime.now():%H:%M:%S}", style="grey50")
@@ -187,7 +189,7 @@ def flow_panel(f):
     return tb
 
 
-def gate_panel(rows):
+def gate_panel(rows, con):
     lines = []
     for name in trader.LLM_BOTS:
         checks = trader.gate(rows, name)
@@ -195,6 +197,13 @@ def gate_panel(rows):
         t = Text(f"{name:8}", style=f"bold {BOT_COLOR[name]}")
         t.append(" GO " if ok_all else " NOT YET ", style="bold black on green3" if ok_all else "bold white on red3")
         lines.append(t)
+        acts = dict(con.execute("SELECT action, COUNT(*) FROM decisions WHERE bot=? GROUP BY action", (name,)).fetchall())
+        err = trader.llm_errors(con, name)
+        lines.append(Text.assemble(("  checks ", "grey62"), (str(sum(acts.values())), "bold white"),
+                                   ("  buy ", "grey62"), (str(acts.get("buy", 0)), "green3"),
+                                   (" sell ", "grey62"), (str(acts.get("sell", 0)), "red1"),
+                                   (" wait ", "grey62"), (str(acts.get("hold", 0)), "white"),
+                                   (" err ", "grey62"), (str(err), "bold red1" if err else "grey50")))
         for part in (checks[:3], checks[3:]):
             t = Text("  ")
             for short, _, ok in part:
@@ -239,20 +248,20 @@ def read_db():
 def render(market, size):
     con = read_db()
     snap = market.snap
-    first = con.execute("SELECT MIN(ts) FROM equity").fetchone()[0]
+    first, last = con.execute("SELECT MIN(ts), MAX(ts) FROM equity").fetchone()
     rows = trader.bot_stats(con, snap["bid"] if snap else None)
     price = snap["features"]["price"] if snap else None
     chart_h = max(5, min(12, size.height - 26))
 
     closes = [float(k[4]) for k in snap["candles"]] if snap else []
-    gate_h = 3 * len(trader.LLM_BOTS) + 3
+    gate_h = 4 * len(trader.LLM_BOTS) + 3
     chart = panel(Chart(closes, chart_h), "BTC · last 4h · 1m candles")
     bots = panel(bots_table(rows, price), "bots · 20 € paper each")
     flow = panel(flow_panel(snap["features"]) if snap else Text("loading…"), "order flow · live")
-    gates = panel(gate_panel(rows), "go / no-go for real money", "#ffd75f")
+    gates = panel(gate_panel(rows, con), "go / no-go for real money", "#ffd75f")
 
     root = Layout()
-    root.split_column(Layout(header(snap, first, market.error), size=3), Layout(name="body"))
+    root.split_column(Layout(header(snap, first, market.error, last), size=3), Layout(name="body"))
     if size.width < 140:  # laptop-sized terminal: one column, flow and gate side by side
         chart_h = max(4, min(8, size.height - 34))
         chart = panel(Chart(closes, chart_h), "BTC · last 4h · 1m candles")
@@ -275,9 +284,9 @@ def render(market, size):
         Layout(panel(Text.from_markup(
             "[grey62]haiku/sonnet[/] Claude decides every 15 min\n"
             "[grey62]rule[/]   fixed rule, no AI\n"
-            "[grey62]hold[/]   bought once, holds\n"
+            "[grey62]hold[/]   just holds BTC = the market itself\n"
             "[grey62]random[/] coin flips\n\n"
-            "[grey50]fees 0.1%/side · stops on 1m candles\n"
+            f"[grey50]fees {trader.FEE * 100:g}%/side (EU exchange) · stops on 1m candles\n"
             "q or Ctrl+C to exit[/]"), "legend", "grey62")),
     )
     con.close()
