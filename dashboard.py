@@ -23,7 +23,7 @@ import trader
 
 BLOCKS = " ▁▂▃▄▅▆▇█"
 SPARK = "▁▂▃▄▅▆▇█"
-BOT_COLOR = {"haiku": "bright_cyan", "sonnet": "bright_magenta", "opus": "#ff875f", "rule": "yellow",
+BOT_COLOR = {"haiku": "bright_cyan", "sonnet": "bright_magenta", "opus": "#ff875f", "aggro": "chartreuse1", "rule": "yellow",
              "hold": "dodger_blue1", "random": "grey62"}
 GRADIENT = ["#5f87ff", "#5fafff", "#5fd7ff", "#5fffd7", "#87ff87", "#d7ff5f", "#ffd75f", "#ff875f"]
 BORDER = "#5f5f87"
@@ -210,24 +210,24 @@ def flow_panel(f):
 
 def gate_panel(rows, con):
     lines = []
+    short = {"profit": "profit", ">hold": ">hold", ">rule": ">rule", ">random": ">rnd", "DD<=15%": "DD"}
     for name in trader.LLM_BOTS:
         checks = trader.gate(rows, name)
         ok_all = all(ok for *_, ok in checks)
-        t = Text(f"{name:8}", style=f"bold {BOT_COLOR[name]}")
-        t.append(" GO " if ok_all else " NOT YET ", style="bold black on green3" if ok_all else "bold white on red3")
-        lines.append(t)
         acts = dict(con.execute("SELECT action, COUNT(*) FROM decisions WHERE bot=? GROUP BY action", (name,)).fetchall())
         err = trader.llm_errors(con, name)
-        lines.append(Text.assemble(("  checks ", "grey62"), (str(sum(acts.values())), "bold white"),
-                                   ("  buy ", "grey62"), (str(acts.get("buy", 0)), "green3"),
-                                   (" sell ", "grey62"), (str(acts.get("sell", 0)), "red1"),
-                                   (" wait ", "grey62"), (str(acts.get("hold", 0)), "white"),
-                                   (" err ", "grey62"), (str(err), "bold red1" if err else "grey50")))
-        for part in (checks[:3], checks[3:]):
-            t = Text("  ")
-            for short, _, ok in part:
-                t.append(("✓ " if ok else "✗ ") + short + "  ", style="green3" if ok else "grey50")
-            lines.append(t)
+        t = Text(f"{name:7}", style=f"bold {BOT_COLOR[name]}")
+        t.append(" GO " if ok_all else " NOT YET ", style="bold black on green3" if ok_all else "bold white on red3")
+        t.append_text(Text.assemble(("  chk ", "grey50"), (str(sum(acts.values())), "white"),
+                                    (" buy ", "grey50"), (str(acts.get("buy", 0)), "green3"),
+                                    (" sell ", "grey50"), (str(acts.get("sell", 0)), "red1"),
+                                    (" err ", "grey50"), (str(err), "bold red1" if err else "grey50")))
+        lines.append(t)
+        t = Text("  ")
+        for label, _, ok in checks:
+            label = short.get(label, label.replace(" trades", ""))
+            t.append(("✓" if ok else "✗") + label + " ", style="green3" if ok else "grey50")
+        lines.append(t)
     lines.append(Text("real money only after GO · 20 € max", style="grey42 italic"))
     return Group(*lines)
 
@@ -274,7 +274,7 @@ def render(market, size):
     chart_h = max(5, min(12, size.height - 26))
 
     closes = [float(k[4]) for k in snap["candles"]] if snap else []
-    gate_h = 4 * len(trader.LLM_BOTS) + 3
+    gate_h = 2 * len(trader.LLM_BOTS) + 3
     chart = panel(Chart(closes, chart_h), "BTC · last 4h · 1m candles")
     bots = panel(bots_table(rows, price), "bots · 20 € paper each")
     flow = panel(flow_panel(snap["features"]) if snap else Text("loading…"), "order flow · live")
@@ -303,6 +303,7 @@ def render(market, size):
         Layout(gates, size=gate_h),
         Layout(panel(Text.from_markup(
             "[grey62]haiku sonnet opus[/] Claude, trader playbook\n"
+            "[grey62]aggro[/]  Sonnet, trades actively\n"
             "[grey62]rule[/]   fixed rule, no AI\n"
             "[grey62]hold[/]   just holds BTC = the market itself\n"
             "[grey62]random[/] coin flips\n\n"

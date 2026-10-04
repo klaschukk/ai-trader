@@ -6,12 +6,13 @@ real Binance fees and pessimistic fills:
   haiku  - Claude Haiku (via `claude -p` on the subscription) decides from market features
   sonnet - same playbook and data, Claude Sonnet
   opus   - same playbook and data, Claude Opus: does a stronger model help?
+  aggro  - Claude Sonnet told to trade actively (reward:risk >= 1.0 instead of 1.5); added later
   (context, prompt and discipline rules for the three: brain.py)
   rule   - fixed momentum+volume rule, no LLM
   hold   - buys once, never sells
   random - coin flips with the same stop/take-profit as rule
 
-Usage:  trader.py tick      (run every 15 min from cron)
+Usage:  trader.py tick [bot...]   (every 15 min from cron; with names: only those bots, e.g. a new one)
         trader.py report    (stats + go/no-go check)
         trader.py live check|status|panic|reset   (real-money mirror, see live.py)
         ./watch             (live dashboard, see dashboard.py)
@@ -36,7 +37,8 @@ START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned r
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
-LLM_BOTS = {"haiku": "haiku", "sonnet": "sonnet", "opus": "opus"}   # bot name -> claude model
+LLM_BOTS = {"haiku": "haiku", "sonnet": "sonnet", "opus": "opus", "aggro": "sonnet"}   # bot name -> claude model
+AGGRESSIVE_BOTS = {"aggro"}  # same data, told to trade actively instead of waiting for A+ setups
 MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
 DEFAULT_STOP_PCT = 1.5
@@ -239,7 +241,10 @@ def llm_errors(con, name):
 
 # ---------------------------------------------------------------- tick
 
-def tick():
+def tick(only=None):
+    """One decision round. `only` limits it to some bots (used to start a newly added bot right away)."""
+    names = [n for n in BOTS if not only or n in only]
+    llm_names = [n for n in names if n in LLM_BOTS]
     con = db()
     snap = market_snapshot()
     f = snap["features"]
@@ -247,7 +252,7 @@ def tick():
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     # 1) exits and day roll for everyone, so the models see their real position
-    for name in BOTS:
+    for name in names:
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
         check_exits(con, bot, snap["candles"], now)
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
@@ -255,19 +260,19 @@ def tick():
             eq = bot["cash"] + bot["qty"] * snap["bid"]
             con.execute("UPDATE bots SET day=?, day_equity=?, entries_today=0 WHERE name=?", (today, eq, name))
     con.commit()
-    bots = {n: con.execute("SELECT * FROM bots WHERE name=?", (n,)).fetchone() for n in BOTS}
+    bots = {n: con.execute("SELECT * FROM bots WHERE name=?", (n,)).fetchone() for n in names}
 
     # 2) all models think at the same time on the same picture of the market
     ctx = brain.market_context(snap, get, SYMBOL)
-    system = brain.system_prompt(FEE, SLIP)
-    prompts = {n: brain.build_prompt(con, bots[n], ctx, now, MAX_ENTRIES_PER_DAY) for n in LLM_BOTS}
-    with ThreadPoolExecutor(len(LLM_BOTS)) as pool:
-        futures = {n: pool.submit(brain.ask, LLM_BOTS[n], prompts[n], system, ROOT) for n in LLM_BOTS}
+    prompts = {n: brain.build_prompt(con, bots[n], ctx, now, MAX_ENTRIES_PER_DAY) for n in llm_names}
+    with ThreadPoolExecutor(max(len(llm_names), 1)) as pool:
+        futures = {n: pool.submit(brain.ask, LLM_BOTS[n], prompts[n],
+                                  brain.system_prompt(FEE, SLIP, n in AGGRESSIVE_BOTS), ROOT) for n in llm_names}
         answers = {n: fut.result() for n, fut in futures.items()}
 
     # 3) execute
     decisions = {}
-    for name in BOTS:
+    for name in names:
         bot = bots[name]
         eq = bot["cash"] + bot["qty"] * snap["bid"]
         holding = bot["qty"] > 0
@@ -280,7 +285,8 @@ def tick():
         elif name == "random":
             d = random_decision(holding)
         else:
-            d = brain.validate(answers[name], snap["bid"], snap["ask"], bot, FEE, SLIP, MAX_STOP_PCT)
+            d = brain.validate(answers[name], snap["bid"], snap["ask"], bot, FEE, SLIP, MAX_STOP_PCT,
+                               brain.MIN_RR_AGGRESSIVE if name in AGGRESSIVE_BOTS else brain.MIN_RR)
 
         action = d["action"]
         if d.get("trail_to") and holding and action == "hold":
@@ -399,4 +405,4 @@ if __name__ == "__main__":
     if cmd == "live":
         live.cli(db(), sys.argv[2:])
     else:
-        {"tick": tick, "report": report}.get(cmd, lambda: print(__doc__))()
+        {"tick": lambda: tick(set(sys.argv[2:]) or None), "report": report}.get(cmd, lambda: print(__doc__))()

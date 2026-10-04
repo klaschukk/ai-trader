@@ -63,9 +63,18 @@ Reply with ONLY one JSON object, no prose and no code fences. All text fields in
 size, stop_price and take_profit_price are required for buy. new_stop_price only while holding."""
 
 
-def system_prompt(fee, slip):
+AGGRESSIVE = """
+
+STYLE OVERRIDE - you are the ACTIVE intraday trader of the team. Being flat is a decision that needs a
+reason: if there is any reasonable short-term edge (momentum, a level bounce, flow turning), take it now
+rather than waiting for a perfect setup, with a tight stop at the nearest level. Holding for 15 minutes to a
+few hours is normal. You still need reward:risk of at least 1.0 after costs, and you still cut losers fast."""
+MIN_RR_AGGRESSIVE = 1.0
+
+
+def system_prompt(fee, slip, aggressive=False):
     return (SYSTEM.replace("{FEE_PCT}", f"{fee * 100:g}")
-            .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}"))
+            .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}")) + (AGGRESSIVE if aggressive else "")
 
 
 # ---------------------------------------------------------------- indicators
@@ -270,7 +279,7 @@ def num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else None
 
 
-def validate(d, bid, ask_px, bot, fee, slip, max_stop_pct):
+def validate(d, bid, ask_px, bot, fee, slip, max_stop_pct, min_rr=MIN_RR):
     """Turn the model's answer into an executable decision; discipline lives here, not in the prompt."""
     if d.get("action") not in ("buy", "sell", "hold"):
         return {"action": "hold", "reason": f"bad LLM output: {json.dumps(d, ensure_ascii=False)[:200]}"}
@@ -290,8 +299,8 @@ def validate(d, bid, ask_px, bot, fee, slip, max_stop_pct):
         cost = entry * (2 * fee + 2 * slip)
         rr = (tp - entry - cost) / (risk + cost)
         d["rr_after_costs"] = round(rr, 2)
-        if rr < MIN_RR:
-            return dict(d, action="hold", blocked=f"reward:risk {rr:.2f} < {MIN_RR}")
+        if rr < min_rr:
+            return dict(d, action="hold", blocked=f"reward:risk {rr:.2f} < {min_rr}")
         d["size"] = d.get("size") if d.get("size") in (0.25, 0.5, 1.0, 1) else 0.5
         d["stop_pct"] = round((1 - stop / entry) * 100, 4)
         d["take_profit_pct"] = round((tp / entry - 1) * 100, 4)
