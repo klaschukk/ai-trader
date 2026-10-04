@@ -11,6 +11,7 @@ real Binance fees and pessimistic fills:
 
 Usage:  trader.py tick      (run every 15 min from cron)
         trader.py report    (stats + go/no-go check)
+        ./watch             (live dashboard, see dashboard.py)
 """
 import glob
 import json
@@ -337,45 +338,59 @@ def tick():
 
 # ---------------------------------------------------------------- report
 
+def bot_stats(con, bid=None):
+    """Per-bot equity, return, trades, win rate, fees, max drawdown (live equity if bid given)."""
+    rows = {}
+    for name in BOTS:
+        b = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
+        eqs = [r[0] for r in con.execute("SELECT equity FROM equity WHERE bot=? ORDER BY ts", (name,))]
+        if bid:
+            eqs.append(b["cash"] + b["qty"] * bid)
+        pnls = [r[0] for r in con.execute("SELECT pnl FROM trades WHERE bot=? AND side='sell'", (name,))]
+        fees = con.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE bot=?", (name,)).fetchone()[0]
+        peak, dd = START_CASH, 0.0
+        for e in eqs:
+            peak = max(peak, e)
+            dd = max(dd, 1 - e / peak)
+        eq = eqs[-1] if eqs else START_CASH
+        rows[name] = {"equity": eq, "ret": (eq / START_CASH - 1) * 100, "trades": len(pnls),
+                      "wins": sum(1 for p in pnls if p > 0), "fees": fees, "dd": dd * 100,
+                      "history": eqs, "qty": b["qty"], "entry": b["entry"]}
+    return rows
+
+
+def gate(rows, name):
+    """The go/no-go rule agreed before the experiment: (short label, long label, passed)."""
+    r = rows[name]
+    return [
+        ("profit", "net profit > 0", r["ret"] > 0),
+        (">hold", "beats buy&hold", r["ret"] > rows["hold"]["ret"]),
+        (">rule", "beats rule (no AI)", r["ret"] > rows["rule"]["ret"]),
+        (">random", "beats random", r["ret"] > rows["random"]["ret"]),
+        (f"{r['trades']}/50 trades", "at least 50 closed trades", r["trades"] >= 50),
+        ("DD<=15%", "max drawdown <= 15%", r["dd"] <= 15),
+    ]
+
+
 def report():
     con = db()
     first = con.execute("SELECT MIN(ts) FROM equity").fetchone()[0]
     if not first:
         print("no ticks yet")
         return
-    days = (time.time() - first) / 86400
-    print(f"running {days:.1f} days, start {START_CASH} USDT per bot\n")
+    print(f"running {(time.time() - first) / 86400:.1f} days, start {START_CASH} USDT per bot\n")
     print(f"{'bot':7}{'equity':>9}{'return':>9}{'trades':>8}{'win%':>7}{'fees':>7}{'maxDD':>8}")
-    rows = {}
-    for name in BOTS:
-        eqs = [r[0] for r in con.execute("SELECT equity FROM equity WHERE bot=? ORDER BY ts", (name,))]
-        sells = con.execute("SELECT pnl FROM trades WHERE bot=? AND side='sell'", (name,)).fetchall()
-        fees = con.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE bot=?", (name,)).fetchone()[0]
-        peak, dd = START_CASH, 0.0
-        for e in eqs:
-            peak = max(peak, e)
-            dd = max(dd, 1 - e / peak)
-        wins = sum(1 for s in sells if s[0] > 0)
-        eq = eqs[-1] if eqs else START_CASH
-        rows[name] = {"ret": (eq / START_CASH - 1) * 100, "trades": len(sells), "dd": dd * 100}
-        print(f"{name:7}{eq:9.3f}{rows[name]['ret']:8.2f}%{len(sells):8}"
-              f"{(wins / len(sells) * 100 if sells else 0):6.0f}%{fees:7.3f}{dd * 100:7.1f}%")
+    rows = bot_stats(con)
+    for name, r in rows.items():
+        win = r["wins"] / r["trades"] * 100 if r["trades"] else 0
+        print(f"{name:7}{r['equity']:9.3f}{r['ret']:8.2f}%{r['trades']:8}{win:6.0f}%{r['fees']:7.3f}{r['dd']:7.1f}%")
 
     for name in LLM_BOTS:
-        llm = rows[name]
-        checks = [
-            ("net profit > 0", llm["ret"] > 0),
-            ("beats buy&hold", llm["ret"] > rows["hold"]["ret"]),
-            ("beats rule (no AI)", llm["ret"] > rows["rule"]["ret"]),
-            ("beats random", llm["ret"] > rows["random"]["ret"]),
-            ("at least 50 closed trades", llm["trades"] >= 50),
-            ("max drawdown <= 15%", llm["dd"] <= 15),
-        ]
+        checks = gate(rows, name)
         print(f"\ngo/no-go for real money - {name}:")
-        for label, ok in checks:
+        for _, label, ok in checks:
             print(f"  [{'x' if ok else ' '}] {label}")
-        print("  => " + ("GO (start with 20, not more)" if all(ok for _, ok in checks) else "NOT YET"))
-
+        print("  => " + ("GO (start with 20, not more)" if all(ok for *_, ok in checks) else "NOT YET"))
         print(f"  last {name} decisions:")
         for r in con.execute("SELECT ts, action, detail FROM decisions WHERE bot=? ORDER BY id DESC LIMIT 6", (name,)):
             reason = json.loads(r["detail"]).get("reason", "")
