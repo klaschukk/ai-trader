@@ -23,7 +23,7 @@ import trader
 
 BLOCKS = " ▁▂▃▄▅▆▇█"
 SPARK = "▁▂▃▄▅▆▇█"
-BOT_COLOR = {"haiku": "bright_cyan", "sonnet": "bright_magenta", "rule": "yellow",
+BOT_COLOR = {"haiku": "bright_cyan", "sonnet": "bright_magenta", "opus": "#ff875f", "rule": "yellow",
              "hold": "dodger_blue1", "random": "grey62"}
 GRADIENT = ["#5f87ff", "#5fafff", "#5fd7ff", "#5fffd7", "#87ff87", "#d7ff5f", "#ffd75f", "#ff875f"]
 BORDER = "#5f5f87"
@@ -242,7 +242,8 @@ def log_panel(con, limit):
     for r in con.execute("SELECT ts, bot, action, detail FROM decisions WHERE bot IN (%s) ORDER BY id DESC LIMIT ?"
                          % ",".join("?" * len(trader.LLM_BOTS)), (*trader.LLM_BOTS, limit)):
         d = json.loads(r["detail"])
-        events.append((r["ts"], r["bot"], r["action"], d.get("reason", ""), d.get("blocked")))
+        setup = f"[{d['setup']}] " if d.get("setup") and d.get("setup") != "none" else ""
+        events.append((r["ts"], r["bot"], r["action"], setup + d.get("reason", ""), d.get("blocked")))
     for r in con.execute("SELECT ts, bot, side, price, pnl, reason FROM trades WHERE bot NOT IN (%s) "
                          "ORDER BY id DESC LIMIT ?" % ",".join("?" * len(trader.LLM_BOTS)),
                          (*trader.LLM_BOTS, limit)):
@@ -301,7 +302,7 @@ def render(market, size):
         Layout(flow, size=10),
         Layout(gates, size=gate_h),
         Layout(panel(Text.from_markup(
-            "[grey62]haiku/sonnet[/] Claude decides every 15 min\n"
+            "[grey62]haiku sonnet opus[/] Claude, trader playbook\n"
             "[grey62]rule[/]   fixed rule, no AI\n"
             "[grey62]hold[/]   just holds BTC = the market itself\n"
             "[grey62]random[/] coin flips\n\n"

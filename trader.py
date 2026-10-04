@@ -4,7 +4,9 @@
 Four bots trade BTCUSDT spot (long-only) on a paper balance with real prices,
 real Binance fees and pessimistic fills:
   haiku  - Claude Haiku (via `claude -p` on the subscription) decides from market features
-  sonnet - same prompt, Claude Sonnet: does a stronger model help?
+  sonnet - same playbook and data, Claude Sonnet
+  opus   - same playbook and data, Claude Opus: does a stronger model help?
+  (context, prompt and discipline rules for the three: brain.py)
   rule   - fixed momentum+volume rule, no LLM
   hold   - buys once, never sells
   random - coin flips with the same stop/take-profit as rule
@@ -14,19 +16,19 @@ Usage:  trader.py tick      (run every 15 min from cron)
         trader.py live check|status|panic|reset   (real-money mirror, see live.py)
         ./watch             (live dashboard, see dashboard.py)
 """
-import glob
 import json
 import math
 import random
 import sqlite3
-import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
 
+import brain
 import live
 
 SYMBOL = "BTCUSDT"
@@ -34,8 +36,7 @@ START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned r
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
-LLM_BOTS = {"haiku": "haiku", "sonnet": "sonnet"}   # bot name -> claude model
-LLM_TIMEOUT = 150
+LLM_BOTS = {"haiku": "haiku", "sonnet": "sonnet", "opus": "opus"}   # bot name -> claude model
 MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
 DEFAULT_STOP_PCT = 1.5
@@ -231,74 +232,9 @@ def random_decision(holding):
     return {"action": "hold", "reason": "coin flip"}
 
 
-LLM_SYSTEM = """You are the decision engine of a small crypto paper-trading bot.
-Market: BTCUSDT spot, long-only (you can only buy, sell what you hold, or wait).
-Every trade costs {FEE_PCT}% fee per side plus spread/slippage, so a round trip costs ~{RT_PCT}%.
-Small edges get eaten by fees: only trade when you expect a move clearly larger than that.
-Waiting is a valid and often correct decision.
-You get market features computed from the last 4 hours of 1-minute Binance data:
-returns, volume vs average, taker buy ratio (share of volume from aggressive buyers),
-trade count vs average, distance from 4h VWAP, 1h volatility, order book imbalance
-(-1 = all asks, +1 = all bids in the top 20 levels), distance from the 24h high/low,
-the crypto Fear & Greed index, and the current UTC session.
-Reply with ONLY a JSON object, no prose, no code fences:
-{"action": "buy"|"sell"|"hold", "size": 0.25|0.5|1.0, "stop_pct": number, "take_profit_pct": number,
- "confidence": 0..1, "reason": "one short sentence in Russian"}
-size/stop_pct/take_profit_pct matter only for buy. stop_pct is the stop-loss distance in percent
-below entry and is mandatory for buys (max 3)."""
-
-
-def llm_system():
-    return (LLM_SYSTEM.replace("{FEE_PCT}", f"{FEE * 100:g}")
-            .replace("{RT_PCT}", f"{(FEE + SLIP) * 200 + 0.02:.2f}"))
-
-
 def llm_errors(con, name):
     return con.execute("SELECT COUNT(*) FROM decisions WHERE bot=? AND (detail LIKE '%LLM error%' "
                        "OR detail LIKE '%bad LLM output%')", (name,)).fetchone()[0]
-
-
-def claude_bin():
-    found = sorted(glob.glob("/root/.vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude"),
-                   key=lambda p: [int(x) if x.isdigit() else x for x in p.split("claude-code-")[1].split("-")[0].split(".")])
-    return found[-1] if found else "claude"
-
-
-def llm_decision(con, bot, f, now):
-    holding = bot["qty"] > 0
-    recent = con.execute("SELECT ts, side, price, pnl, reason FROM trades WHERE bot=? "
-                         "ORDER BY id DESC LIMIT 6", (bot["name"],)).fetchall()
-    state = {
-        "cash_usdt": round(bot["cash"], 4),
-        "position_btc": bot["qty"],
-        "position_value_usdt": round(bot["qty"] * f["price"], 4),
-        "entry_price_incl_fee": round(bot["entry"], 2) if holding else None,
-        "unrealized_pnl_pct": round((f["price"] / bot["entry"] - 1) * 100, 3) if holding else None,
-        "stop_price": round(bot["stop"], 2) if holding else None,
-        "take_profit_price": round(bot["tp"], 2) if holding else None,
-        "minutes_in_position": round((now - bot["entry_ts"]) / 60) if holding else None,
-        "entries_used_today": f"{bot['entries_today']}/{MAX_ENTRIES_PER_DAY}",
-        "my_recent_trades": [dict(r) | {"ts": datetime.fromtimestamp(r["ts"], timezone.utc).strftime("%m-%d %H:%M")}
-                             for r in recent],
-    }
-    prompt = json.dumps({"market": f, "my_account": state}, ensure_ascii=False)
-    cmd = [claude_bin(), "-p", prompt, "--model", LLM_BOTS[bot["name"]], "--tools", "",
-           "--system-prompt", llm_system(), "--no-session-persistence", "--output-format", "json"]
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=LLM_TIMEOUT, cwd=ROOT)
-        text = json.loads(out.stdout)["result"]
-        d = json.loads(text[text.index("{"):text.rindex("}") + 1])
-    except Exception as e:  # no answer = no trade
-        return {"action": "hold", "reason": f"LLM error: {type(e).__name__}: {str(e)[:200]}"}
-    if d.get("action") not in ("buy", "sell", "hold"):
-        return {"action": "hold", "reason": f"bad LLM output: {text[:200]}"}
-    if d["action"] == "buy":
-        d["size"] = d.get("size") if d.get("size") in (0.25, 0.5, 1.0, 1) else 0.5
-        stop = d.get("stop_pct")
-        d["stop_pct"] = min(float(stop), MAX_STOP_PCT) if isinstance(stop, (int, float)) and stop > 0 else DEFAULT_STOP_PCT
-        tp = d.get("take_profit_pct")
-        d["take_profit_pct"] = float(tp) if isinstance(tp, (int, float)) and tp > 0 else 0
-    return d
 
 
 # ---------------------------------------------------------------- tick
@@ -310,15 +246,30 @@ def tick():
     now = int(time.time())
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    decisions = {}
+    # 1) exits and day roll for everyone, so the models see their real position
     for name in BOTS:
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
         check_exits(con, bot, snap["candles"], now)
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
-        eq = bot["cash"] + bot["qty"] * snap["bid"]
         if bot["day"] != today:
+            eq = bot["cash"] + bot["qty"] * snap["bid"]
             con.execute("UPDATE bots SET day=?, day_equity=?, entries_today=0 WHERE name=?", (today, eq, name))
-            bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
+    con.commit()
+    bots = {n: con.execute("SELECT * FROM bots WHERE name=?", (n,)).fetchone() for n in BOTS}
+
+    # 2) all models think at the same time on the same picture of the market
+    ctx = brain.market_context(snap, get, SYMBOL)
+    system = brain.system_prompt(FEE, SLIP)
+    prompts = {n: brain.build_prompt(con, bots[n], ctx, now, MAX_ENTRIES_PER_DAY) for n in LLM_BOTS}
+    with ThreadPoolExecutor(len(LLM_BOTS)) as pool:
+        futures = {n: pool.submit(brain.ask, LLM_BOTS[n], prompts[n], system, ROOT) for n in LLM_BOTS}
+        answers = {n: fut.result() for n, fut in futures.items()}
+
+    # 3) execute
+    decisions = {}
+    for name in BOTS:
+        bot = bots[name]
+        eq = bot["cash"] + bot["qty"] * snap["bid"]
         holding = bot["qty"] > 0
 
         if name == "hold":
@@ -329,9 +280,11 @@ def tick():
         elif name == "random":
             d = random_decision(holding)
         else:
-            d = llm_decision(con, bot, f, now)
+            d = brain.validate(answers[name], snap["bid"], snap["ask"], bot, FEE, SLIP, MAX_STOP_PCT)
 
         action = d["action"]
+        if d.get("trail_to") and holding and action == "hold":
+            con.execute("UPDATE bots SET stop=? WHERE name=?", (d["trail_to"], name))
         if action == "buy":
             blocked = None
             if bot["cash"] < MIN_NOTIONAL:
@@ -353,15 +306,16 @@ def tick():
         decisions[name] = d
         con.execute("INSERT INTO decisions(ts,bot,action,detail,features) VALUES(?,?,?,?,?)",
                     (now, name, action, json.dumps(d, ensure_ascii=False),
-                     json.dumps(f) if name in LLM_BOTS else None))
+                     json.dumps(ctx, ensure_ascii=False) if name in LLM_BOTS else None))
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
         con.execute("UPDATE bots SET last_tick=? WHERE name=?", (now, name))
         con.execute("INSERT INTO equity VALUES(?,?,?,?)",
                     (now, name, bot["cash"] + bot["qty"] * snap["bid"], f["price"]))
         con.commit()
-        print(f"{datetime.now(timezone.utc):%m-%d %H:%M} {name:6} {action:4} {d.get('reason', '')[:90]}"
-              + (f" [blocked: {d['blocked']}]" if d.get("blocked") else ""))
-
+        setup = f"[{d['setup']}] " if d.get("setup") and d.get("setup") != "none" else ""
+        print(f"{datetime.now(timezone.utc):%m-%d %H:%M} {name:6} {action:4} {setup}{d.get('reason', '')[:90]}"
+              + (f" [blocked: {d['blocked']}]" if d.get("blocked") else "")
+              + (f" [stop -> {d['trail_to']:.0f}]" if d.get("trail_to") else ""))
 
     cfg = live.load_env()
     if cfg["LIVE_ENABLED"] == "1":

@@ -1,0 +1,302 @@
+"""The LLM traders: multi-timeframe market context, an experienced-trader playbook,
+and code-side discipline (stop limits, minimum reward:risk, stops only move up)."""
+import glob
+import json
+import subprocess
+from datetime import datetime, timezone
+
+import requests
+
+FAPI = "https://fapi.binance.com"
+MIN_RR = 1.5              # reward:risk after costs a buy must offer
+MIN_STOP_PCT = 0.3
+LLM_TIMEOUT = 280
+
+SYSTEM = """You are an experienced discretionary crypto trader managing a small BTC spot account.
+Long-only: you can buy, sell what you hold, or wait. You are measured over weeks, after fees, against
+buy-and-hold, a simple rule bot and a random bot. Your edge has to come from selectivity and risk control.
+
+Costs: {FEE_PCT}% fee per side plus spread/slippage, round trip about {RT_PCT}%. A trade whose target is
+less than ~3x the round-trip cost is not worth taking.
+
+How you work at every check (every 15 minutes):
+1. Top-down. Daily regime (trend, where price sits in the 30-day range), then the 1h trend (EMA20/EMA50,
+   efficiency_24h: below 0.25 is chop, above 0.5 is a clean trend), then 15m price action and candles.
+2. Levels. Nearest swing resistance/support and the 24h high/low. Do not buy right under resistance.
+   Good entries sit near support / VWAP / EMA in an uptrend, or on a confirmed breakout.
+3. Flow. Taker buy ratio, volume and trade count vs average. The order book imbalance is thin and easily
+   spoofed: weak evidence on its own.
+4. Positioning (perpetual futures). Funding: high positive = crowded longs, flush risk; negative = crowded
+   shorts, squeeze fuel. Open interest: rising OI with rising price = new longs (trend fuel), rising OI with
+   falling price = new shorts, falling OI = deleveraging. Long/short account ratio: the crowd is usually
+   wrong at extremes.
+5. Context. Sessions (Asia often quiet; EU open 07:00 UTC and US open 13:30 UTC bring volume and fake-outs),
+   ETH as a risk-appetite check, Fear & Greed only at extremes.
+6. Your own previous plans (my_recent_checks). Stay consistent; change your mind on new evidence, not noise.
+
+Setups (name one, or "none"):
+- trend-pullback: higher-timeframe uptrend, pullback into support/VWAP/EMA, selling fades, buyers return.
+- breakout: clean break of a level with volume > 1.5x average and buyer aggression, not already far
+  extended from VWAP.
+- reclaim: a failed breakdown below support that is quickly reclaimed with strong buying.
+- range-long: clear chop, buy near the bottom of the range with the stop just below it.
+Avoid: chasing a big impulsive move, buying into resistance, low-volume drift, revenge trades after a loss.
+
+Risk. The stop goes beyond the level that invalidates the idea (not an arbitrary percent), at most 3% away.
+The target is the next meaningful level; reward:risk after costs must be at least 1.5 (code rejects worse).
+Size: 1.0 only for A+ setups with several confirming factors, 0.5 normal, 0.25 speculative.
+In a position: hold while the thesis is intact; sell when it is invalidated or momentum clearly fails near
+the target; trail the stop up with new_stop_price to protect gains once the move goes your way (for example
+to breakeven after +1R). Never move a stop down.
+
+Reply with ONLY one JSON object, no prose and no code fences. All text fields in Russian.
+{"analysis": "3-6 short sentences: regime, levels, flow, positioning, conclusion",
+ "setup": "trend-pullback" | "breakout" | "reclaim" | "range-long" | "none",
+ "action": "buy" | "sell" | "hold",
+ "size": 0.25 | 0.5 | 1.0,
+ "stop_price": number,
+ "take_profit_price": number,
+ "new_stop_price": number or null,
+ "confidence": number 0..1,
+ "plan": "one sentence: what you are waiting for / what would change your mind",
+ "reason": "one short sentence for the log"}
+size, stop_price and take_profit_price are required for buy. new_stop_price only while holding."""
+
+
+def system_prompt(fee, slip):
+    return (SYSTEM.replace("{FEE_PCT}", f"{fee * 100:g}")
+            .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}"))
+
+
+# ---------------------------------------------------------------- indicators
+
+def ema(vals, n):
+    k, e = 2 / (n + 1), vals[0]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+    return e
+
+
+def atr_pct(kl, n=14):
+    trs = []
+    for i in range(1, len(kl)):
+        h, low, prev = float(kl[i][2]), float(kl[i][3]), float(kl[i - 1][4])
+        trs.append(max(h - low, abs(h - prev), abs(low - prev)))
+    return sum(trs[-n:]) / min(n, len(trs)) / float(kl[-1][4]) * 100
+
+
+def efficiency(closes):
+    """1 = straight-line trend, ~0 = pure chop."""
+    path = sum(abs(closes[i] - closes[i - 1]) for i in range(1, len(closes)))
+    return abs(closes[-1] - closes[0]) / path if path else 0
+
+
+def swing_levels(kl, price, width=2):
+    highs, lows = [], []
+    for i in range(width, len(kl) - width):
+        window = kl[i - width:i + width + 1]
+        h, low = float(kl[i][2]), float(kl[i][3])
+        if h >= max(float(k[2]) for k in window):
+            highs.append(h)
+        if low <= min(float(k[3]) for k in window):
+            lows.append(low)
+    res = sorted({round(h) for h in highs if h > price})[:3]
+    sup = sorted({round(low) for low in lows if low < price}, reverse=True)[:3]
+    return res, sup
+
+
+def candles_15m(k1):
+    out = []
+    first = next((i for i, k in enumerate(k1) if (k[0] // 60000) % 15 == 0), 0)   # align to :00/:15/:30/:45
+    for i in range(first, len(k1), 15):
+        g = k1[i:i + 15]
+        v = sum(float(k[5]) for k in g)
+        tb = sum(float(k[9]) for k in g)
+        out.append([datetime.fromtimestamp(g[0][0] / 1000, timezone.utc).strftime("%H:%M"),
+                    round(float(g[0][1])), round(max(float(k[2]) for k in g)), round(min(float(k[3]) for k in g)),
+                    round(float(g[-1][4])), round(v, 1), round(tb / v * 100) if v else 50])
+    return out
+
+
+def minutes_until(hour, minute, now):
+    m = (hour * 60 + minute) - (now.hour * 60 + now.minute)
+    return m if m >= 0 else m + 1440
+
+
+# ---------------------------------------------------------------- market context
+
+def market_context(snap, get, symbol="BTCUSDT"):
+    """Everything an experienced trader would glance at, as compact JSON. Each block is optional."""
+    f = snap["features"]
+    price = f["price"]
+    now = datetime.now(timezone.utc)
+    ctx = {"now_utc": now.strftime("%Y-%m-%d %H:%M"), "price": price}
+
+    def block(name, fn):
+        try:
+            ctx[name] = fn()
+        except Exception as e:
+            ctx[name] = f"unavailable ({type(e).__name__})"
+
+    def daily():
+        kd = get("klines", symbol=symbol, interval="1d", limit=31)
+        closes = [float(k[4]) for k in kd]
+        hi, lo = max(float(k[2]) for k in kd[-30:]), min(float(k[3]) for k in kd[-30:])
+        return {"ret_7d_pct": round((price / closes[-8] - 1) * 100, 2),
+                "ret_30d_pct": round((price / closes[-31] - 1) * 100, 2),
+                "price_vs_sma20d_pct": round((price / (sum(closes[-20:]) / 20) - 1) * 100, 2),
+                "position_in_30d_range_pct": round((price - lo) / (hi - lo) * 100) if hi > lo else 50,
+                "range_30d": [round(lo), round(hi)],
+                "atr14_daily_pct": round(atr_pct(kd), 2),
+                "last_7_daily_closes": [round(c) for c in closes[-8:-1]]}
+
+    def hourly():
+        kh = get("klines", symbol=symbol, interval="1h", limit=73)   # last one is the forming hour
+        closes = [float(k[4]) for k in kh]
+        e20, e50 = ema(closes, 20), ema(closes, 50)
+        trend = "up" if price > e20 > e50 else "down" if price < e20 < e50 else "mixed"
+        res, sup = swing_levels(kh, price)
+        return {"trend": trend, "ema20": round(e20), "ema50": round(e50),
+                "efficiency_24h": round(efficiency(closes[-24:]), 2),
+                "atr14_1h_pct": round(atr_pct(kh), 3),
+                "high_24h": round(max(float(k[2]) for k in kh[-24:])),
+                "low_24h": round(min(float(k[3]) for k in kh[-24:])),
+                "swing_resistance_above": res, "swing_support_below": sup}
+
+    def derivatives():
+        out = {}
+        pi = requests.get(f"{FAPI}/fapi/v1/premiumIndex", params={"symbol": symbol}, timeout=10).json()
+        out["funding_rate_pct_per_8h"] = round(float(pi["lastFundingRate"]) * 100, 4)
+        oi = requests.get(f"{FAPI}/futures/data/openInterestHist",
+                          params={"symbol": symbol, "period": "1h", "limit": 25}, timeout=10).json()
+        v = [float(x["sumOpenInterest"]) for x in oi]
+        out["open_interest_change_pct"] = {"1h": round((v[-1] / v[-2] - 1) * 100, 2),
+                                           "4h": round((v[-1] / v[-5] - 1) * 100, 2),
+                                           "24h": round((v[-1] / v[0] - 1) * 100, 2)}
+        ls = requests.get(f"{FAPI}/futures/data/globalLongShortAccountRatio",
+                          params={"symbol": symbol, "period": "1h", "limit": 25}, timeout=10).json()
+        out["long_short_account_ratio"] = {"now": float(ls[-1]["longShortRatio"]),
+                                           "24h_ago": float(ls[0]["longShortRatio"])}
+        tk = requests.get(f"{FAPI}/futures/data/takerlongshortRatio",
+                          params={"symbol": symbol, "period": "1h", "limit": 4}, timeout=10).json()
+        out["futures_taker_buy_sell_ratio_last_4h"] = [round(float(x["buySellRatio"]), 3) for x in tk]
+        return out
+
+    def cross():
+        eth = get("ticker/24hr", symbol="ETHUSDT")
+        out = {"eth_24h_pct": round(float(eth["priceChangePercent"]), 2)}
+        try:
+            fng = requests.get("https://api.alternative.me/fng/?limit=1", timeout=10).json()["data"][0]
+            out["fear_greed"] = f"{fng['value']} ({fng['value_classification']})"
+        except Exception:
+            pass
+        return out
+
+    block("daily", daily)
+    block("hourly", hourly)
+    ctx["intraday"] = {k: f[k] for k in ("ret_15m_pct", "ret_1h_pct", "ret_4h_pct", "price_vs_vwap_4h_pct",
+                                         "volatility_1h_pct", "volume_15m_vs_4h_avg", "trades_15m_vs_4h_avg",
+                                         "taker_buy_ratio_15m", "taker_buy_ratio_1h", "book_imbalance_top20",
+                                         "spread_bps")}
+    ctx["intraday"]["vwap_4h"] = round(snap["vwap"])
+    ctx["last_16_candles_15m"] = {"columns": ["utc", "open", "high", "low", "close", "volume_btc", "taker_buy_%"],
+                                  "rows": candles_15m(snap["candles"])}
+    block("derivatives", derivatives)
+    block("cross_market", cross)
+    ctx["session"] = {"now": f["session_utc"], "minutes_to_eu_open": minutes_until(7, 0, now),
+                      "minutes_to_us_open": minutes_until(13, 30, now)}
+    return ctx
+
+
+# ---------------------------------------------------------------- prompt / call / validation
+
+def build_prompt(con, bot, ctx, now, max_entries):
+    price = ctx["price"]
+    holding = bot["qty"] > 0
+    trades = con.execute("SELECT ts, side, price, pnl, reason FROM trades WHERE bot=? ORDER BY id DESC LIMIT 6",
+                         (bot["name"],)).fetchall()
+    pnls = [r[0] for r in con.execute("SELECT pnl FROM trades WHERE bot=? AND side='sell'", (bot["name"],))]
+    checks = con.execute("SELECT ts, action, detail FROM decisions WHERE bot=? ORDER BY id DESC LIMIT 4",
+                         (bot["name"],)).fetchall()
+    equity = bot["cash"] + bot["qty"] * price
+
+    def hhmm(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%m-%d %H:%M")
+
+    recent_checks = []
+    for r in checks:
+        d = json.loads(r["detail"])
+        recent_checks.append({"utc": hhmm(r["ts"]), "action": r["action"], "setup": d.get("setup"),
+                              "plan": d.get("plan"), "reason": d.get("reason")})
+    account = {
+        "equity_usdt": round(equity, 3), "return_since_start_pct": round((equity / 20 - 1) * 100, 2),
+        "closed_trades": len(pnls), "wins": sum(1 for p in pnls if p > 0),
+        "cash_usdt": round(bot["cash"], 3),
+        "position_btc": bot["qty"],
+        "entries_used_today": f"{bot['entries_today']}/{max_entries}",
+    }
+    if holding:
+        account |= {"entry_price_incl_fee": round(bot["entry"], 1),
+                    "unrealized_pnl_pct": round((price / bot["entry"] - 1) * 100, 3),
+                    "stop_price": round(bot["stop"], 1), "take_profit_price": round(bot["tp"], 1) or None,
+                    "minutes_in_position": round((now - bot["entry_ts"]) / 60)}
+    account["my_recent_trades"] = [{"utc": hhmm(r["ts"]), "side": r["side"], "price": round(r["price"], 1),
+                                    "pnl_usdt": round(r["pnl"], 4), "note": r["reason"][:80]} for r in trades]
+    return json.dumps({"market": ctx, "my_account": account, "my_recent_checks": recent_checks},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def claude_bin():
+    found = sorted(glob.glob("/root/.vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude"),
+                   key=lambda p: [int(x) if x.isdigit() else x
+                                  for x in p.split("claude-code-")[1].split("-")[0].split(".")])
+    return found[-1] if found else "claude"
+
+
+def ask(model, prompt, system, cwd):
+    """One Claude call through the subscription. Any failure becomes a 'hold' (no answer = no trade)."""
+    cmd = [claude_bin(), "-p", prompt, "--model", model, "--tools", "", "--system-prompt", system,
+           "--no-session-persistence", "--output-format", "json"]
+    text = ""
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=LLM_TIMEOUT, cwd=cwd)
+        text = json.loads(out.stdout)["result"]
+        return json.loads(text[text.index("{"):text.rindex("}") + 1])
+    except Exception as e:
+        return {"action": "hold", "reason": f"LLM error: {type(e).__name__}: {str(e)[:150]} {text[:100]}"}
+
+
+def num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else None
+
+
+def validate(d, bid, ask_px, bot, fee, slip, max_stop_pct):
+    """Turn the model's answer into an executable decision; discipline lives here, not in the prompt."""
+    if d.get("action") not in ("buy", "sell", "hold"):
+        return {"action": "hold", "reason": f"bad LLM output: {json.dumps(d, ensure_ascii=False)[:200]}"}
+    d = dict(d)
+    holding = bot["qty"] > 0
+    if d["action"] == "buy":
+        entry = ask_px * (1 + slip)
+        stop = num(d.get("stop_price"))
+        if stop is None or stop >= entry:
+            stop = entry * (1 - 1.5 / 100)
+            d["note"] = "stop missing/invalid -> 1.5%"
+        stop = min(max(stop, entry * (1 - max_stop_pct / 100)), entry * (1 - MIN_STOP_PCT / 100))
+        risk = entry - stop
+        tp = num(d.get("take_profit_price"))
+        if tp is None or tp <= entry:
+            return dict(d, action="hold", blocked="no valid take-profit")
+        cost = entry * (2 * fee + 2 * slip)
+        rr = (tp - entry - cost) / (risk + cost)
+        d["rr_after_costs"] = round(rr, 2)
+        if rr < MIN_RR:
+            return dict(d, action="hold", blocked=f"reward:risk {rr:.2f} < {MIN_RR}")
+        d["size"] = d.get("size") if d.get("size") in (0.25, 0.5, 1.0, 1) else 0.5
+        d["stop_pct"] = round((1 - stop / entry) * 100, 4)
+        d["take_profit_pct"] = round((tp / entry - 1) * 100, 4)
+    if holding:
+        new_stop = num(d.get("new_stop_price"))
+        if new_stop and new_stop > bot["stop"] and new_stop < bid * 0.999:
+            d["trail_to"] = new_stop
+    return d
