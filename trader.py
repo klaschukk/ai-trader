@@ -3,7 +3,8 @@
 
 Four bots trade BTCUSDT spot (long-only) on a paper balance with real prices,
 real Binance fees and pessimistic fills:
-  llm    - Claude (via `claude -p` on the subscription) decides from market features
+  haiku  - Claude Haiku (via `claude -p` on the subscription) decides from market features
+  sonnet - same prompt, Claude Sonnet: does a stronger model help?
   rule   - fixed momentum+volume rule, no LLM
   hold   - buys once, never sells
   random - coin flips with the same stop/take-profit as rule
@@ -29,13 +30,13 @@ START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned r
 FEE = 0.001                # Binance spot taker fee, 0.1% per side
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
-LLM_MODEL = "haiku"
+LLM_BOTS = {"haiku": "haiku", "sonnet": "sonnet"}   # bot name -> claude model
 LLM_TIMEOUT = 150
 MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
 DEFAULT_STOP_PCT = 1.5
 DAILY_LOSS_LIMIT = 0.10    # no new entries after -10% from the day's starting equity
-BOTS = ["llm", "rule", "hold", "random"]
+BOTS = [*LLM_BOTS, "rule", "hold", "random"]
 
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data" / "trader.db"
@@ -239,8 +240,8 @@ def claude_bin():
 
 def llm_decision(con, bot, f, now):
     holding = bot["qty"] > 0
-    recent = con.execute("SELECT ts, side, price, pnl, reason FROM trades WHERE bot='llm' "
-                         "ORDER BY id DESC LIMIT 6").fetchall()
+    recent = con.execute("SELECT ts, side, price, pnl, reason FROM trades WHERE bot=? "
+                         "ORDER BY id DESC LIMIT 6", (bot["name"],)).fetchall()
     state = {
         "cash_usdt": round(bot["cash"], 4),
         "position_btc": bot["qty"],
@@ -255,7 +256,7 @@ def llm_decision(con, bot, f, now):
                              for r in recent],
     }
     prompt = json.dumps({"market": f, "my_account": state}, ensure_ascii=False)
-    cmd = [claude_bin(), "-p", prompt, "--model", LLM_MODEL, "--tools", "",
+    cmd = [claude_bin(), "-p", prompt, "--model", LLM_BOTS[bot["name"]], "--tools", "",
            "--system-prompt", LLM_SYSTEM, "--no-session-persistence", "--output-format", "json"]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=LLM_TIMEOUT, cwd=ROOT)
@@ -324,7 +325,7 @@ def tick():
 
         con.execute("INSERT INTO decisions(ts,bot,action,detail,features) VALUES(?,?,?,?,?)",
                     (now, name, action, json.dumps(d, ensure_ascii=False),
-                     json.dumps(f) if name == "llm" else None))
+                     json.dumps(f) if name in LLM_BOTS else None))
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
         con.execute("UPDATE bots SET last_tick=? WHERE name=?", (now, name))
         con.execute("INSERT INTO equity VALUES(?,?,?,?)",
@@ -360,24 +361,25 @@ def report():
         print(f"{name:7}{eq:9.3f}{rows[name]['ret']:8.2f}%{len(sells):8}"
               f"{(wins / len(sells) * 100 if sells else 0):6.0f}%{fees:7.3f}{dd * 100:7.1f}%")
 
-    llm = rows["llm"]
-    checks = [
-        ("LLM net profit > 0", llm["ret"] > 0),
-        ("LLM beats buy&hold", llm["ret"] > rows["hold"]["ret"]),
-        ("LLM beats rule (no AI)", llm["ret"] > rows["rule"]["ret"]),
-        ("LLM beats random", llm["ret"] > rows["random"]["ret"]),
-        ("at least 50 closed trades", llm["trades"] >= 50),
-        ("max drawdown <= 15%", llm["dd"] <= 15),
-    ]
-    print("\ngo/no-go for real money:")
-    for label, ok in checks:
-        print(f"  [{'x' if ok else ' '}] {label}")
-    print("  => " + ("GO (start with 20, not more)" if all(ok for _, ok in checks) else "NOT YET"))
+    for name in LLM_BOTS:
+        llm = rows[name]
+        checks = [
+            ("net profit > 0", llm["ret"] > 0),
+            ("beats buy&hold", llm["ret"] > rows["hold"]["ret"]),
+            ("beats rule (no AI)", llm["ret"] > rows["rule"]["ret"]),
+            ("beats random", llm["ret"] > rows["random"]["ret"]),
+            ("at least 50 closed trades", llm["trades"] >= 50),
+            ("max drawdown <= 15%", llm["dd"] <= 15),
+        ]
+        print(f"\ngo/no-go for real money - {name}:")
+        for label, ok in checks:
+            print(f"  [{'x' if ok else ' '}] {label}")
+        print("  => " + ("GO (start with 20, not more)" if all(ok for _, ok in checks) else "NOT YET"))
 
-    print("\nlast LLM decisions:")
-    for r in con.execute("SELECT ts, action, detail FROM decisions WHERE bot='llm' ORDER BY id DESC LIMIT 8"):
-        reason = json.loads(r["detail"]).get("reason", "")
-        print(f"  {datetime.fromtimestamp(r['ts'], timezone.utc):%m-%d %H:%M} {r['action']:4} {reason[:100]}")
+        print(f"  last {name} decisions:")
+        for r in con.execute("SELECT ts, action, detail FROM decisions WHERE bot=? ORDER BY id DESC LIMIT 6", (name,)):
+            reason = json.loads(r["detail"]).get("reason", "")
+            print(f"    {datetime.fromtimestamp(r['ts'], timezone.utc):%m-%d %H:%M} {r['action']:4} {reason[:100]}")
 
 
 if __name__ == "__main__":
