@@ -6,7 +6,7 @@ real Binance fees and pessimistic fills:
   haiku  - Claude Haiku (via `claude -p` on the subscription) decides from market features
   sonnet - same playbook and data, Claude Sonnet
   opus   - same playbook and data, Claude Opus: does a stronger model help?
-  aggro  - Claude Sonnet told to trade actively (reward:risk >= 1.0 instead of 1.5); added later
+  aggro  - Claude Sonnet as an always-in momentum day-trader (target only has to cover costs); added later
   (context, prompt and discipline rules for the three: brain.py)
   rule   - fixed momentum+volume rule, no LLM
   hold   - buys once, never sells

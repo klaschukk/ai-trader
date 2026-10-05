@@ -65,11 +65,14 @@ size, stop_price and take_profit_price are required for buy. new_stop_price only
 
 AGGRESSIVE = """
 
-STYLE OVERRIDE - you are the ACTIVE intraday trader of the team. Being flat is a decision that needs a
-reason: if there is any reasonable short-term edge (momentum, a level bounce, flow turning), take it now
-rather than waiting for a perfect setup, with a tight stop at the nearest level. Holding for 15 minutes to a
-few hours is normal. You still need reward:risk of at least 1.0 after costs, and you still cut losers fast."""
-MIN_RR_AGGRESSIVE = 1.0
+STYLE OVERRIDE - you are the team's ACTIVE momentum day-trader and this overrides the selectivity above.
+Your default is to HOLD A POSITION. Stay flat only when the short-term picture is clearly bearish (1h trend
+down, sellers in control, price losing VWAP). Otherwise buy now: no need to wait for a perfect setup, for a
+pullback or for a breakout confirmation. Use a tight stop just under the nearest level or recent 15m low
+(usually 0.3-0.8% away) and a realistic target; for you the code only requires the target to cover the
+round-trip cost. Holding 15 minutes to a few hours is normal. Cut losers fast, re-enter when the picture
+turns up again, trail the stop as soon as the trade is in profit."""
+MIN_RR_AGGRESSIVE = 0.0   # target must at least pay the round trip
 
 
 def system_prompt(fee, slip, aggressive=False):
