@@ -33,7 +33,7 @@ class GridTest(unittest.TestCase):
         self.tick([candle(0, 100, 100, 100, 100)], 60, 100.0)                     # anchor at 100
         self.tick([candle(1, 100, 100, 97.5, 97.6)], 120, 97.6)                   # crosses 99.0 and 98.0
         self.assertEqual([t[0] for t in self.trades], ["buy", "buy"])
-        self.assertAlmostEqual(self.bot()["cash"], 10.0)
+        self.assertAlmostEqual(self.bot()["cash"], 10.0)   # lots held, so no extra base lot
         self.tick([candle(3, 97.6, 99.2, 97.6, 99.1)], 240, 99.1)                 # 98.03 -> sell at L-1 = 99.0
         sells = [t for t in self.trades if t[0] == "sell"]
         self.assertEqual(len(sells), 1)
@@ -50,6 +50,13 @@ class GridTest(unittest.TestCase):
         self.tick([candle(0, 100, 100, 100, 100)], 60, 100.0)
         self.tick([candle(1, 100, 100, 98.9, 99.5), candle(2, 99.5, 100.5, 99.5, 100.4)], 180, 100.4)
         self.assertEqual([t[0] for t in self.trades], ["buy"])
+
+    def test_base_lot_when_flat_sells_a_full_step_higher(self):
+        self.tick([candle(0, 100, 100, 100, 100)], 60, 100.0)
+        self.tick([candle(1, 100, 100.95, 100, 100.9)], 120, 100.9)               # no level crossed downwards
+        self.assertEqual(len(self.trades), 1)
+        level = self.con.execute("SELECT level FROM grid_lots").fetchone()[0]
+        self.assertGreaterEqual(grid.level_price(100, level + 1), 100.9 * 1.0075)
 
 
 class RangeTest(unittest.TestCase):

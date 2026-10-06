@@ -3,7 +3,8 @@
 Levels sit at P0 * (1 + STEP)^k around the price at the first tick. When the price trades down to a level
 that holds no lot, buy one lot there; each lot is sold one level higher. Fills are checked against every
 1m candle since the last tick (sells first, pessimistic for buys in the same candle is not needed: a lot
-bought in a candle can only sell on a later candle). No stop: in a downtrend it ends up holding lots.
+bought in a candle can only sell on a later candle). It always keeps at least one lot (bought at market when
+it holds none) so it also earns on the way up. No stop: in a downtrend it ends up holding lots.
 """
 import math
 
@@ -68,6 +69,19 @@ def run(con, bot, candles, price, now, fee, slip, log_trade):
             log_trade("buy", px, qty, fee_cost, cash, 0, f"grid level {k}")
             events.append(f"bought L{k}")
         prev_close = float(k1[4])
+    # a grid always keeps at least one lot so it also earns when the price goes up; the market buy is filed
+    # under a level whose sell target is a full step above the fill
+    if not con.execute("SELECT 1 FROM grid_lots").fetchone() and cash >= LOT:
+        px = price * (1 + slip)
+        k = math.floor(math.log(px / p0) / math.log(1 + STEP))
+        while level_price(p0, k + 1) < px * (1 + STEP * 0.75):
+            k += 1
+        fee_cost = LOT * fee
+        qty = (LOT - fee_cost) / px
+        cash -= LOT
+        con.execute("INSERT INTO grid_lots VALUES(?,?,?,?,?)", (k, px, qty, LOT, now))
+        log_trade("buy", px, qty, fee_cost, cash, 0, f"grid base lot, sells at {level_price(p0, k + 1):.0f}")
+        events.append(f"base lot L{k}")
     lots = con.execute("SELECT COALESCE(SUM(qty),0), COALESCE(SUM(cost),0) FROM grid_lots").fetchone()
     qty, cost = lots[0], lots[1]
     con.execute("UPDATE bots SET cash=?, qty=?, entry=?, entry_ts=? WHERE name=?",
