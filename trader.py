@@ -3,7 +3,7 @@
 
 Four bots trade BTCUSDT spot (long-only) on a paper balance with real prices,
 real Binance fees and pessimistic fills:
-  haiku  - Claude Haiku (via `claude -p` on the subscription) decides from market features
+  (haiku ran 10-04..10-06 and was removed to save subscription limits: it mirrored sonnet)
   sonnet - same playbook and data, Claude Sonnet
   opus   - same playbook and data, Claude Opus: does a stronger model help?
   aggro  - Claude Sonnet as an always-in momentum day-trader (target only has to cover costs); added later
@@ -37,7 +37,8 @@ START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned r
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
-LLM_BOTS = {"haiku": "haiku", "sonnet": "sonnet", "opus": "opus", "aggro": "sonnet"}   # bot name -> claude model
+LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "aggro": "sonnet"}   # bot name -> claude model (via subscription)
+LLM_EVERY_30_MIN = {"opus"}  # heaviest on the subscription limit: thinks at :00 and :30 only
 AGGRESSIVE_BOTS = {"aggro"}  # same data, told to trade actively instead of waiting for A+ setups
 MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
@@ -244,7 +245,8 @@ def llm_errors(con, name):
 def tick(only=None):
     """One decision round. `only` limits it to some bots (used to start a newly added bot right away)."""
     names = [n for n in BOTS if not only or n in only]
-    llm_names = [n for n in names if n in LLM_BOTS]
+    quarter = datetime.now(timezone.utc).minute // 15
+    llm_names = [n for n in names if n in LLM_BOTS and (only or n not in LLM_EVERY_30_MIN or quarter % 2 == 0)]
     con = db()
     snap = market_snapshot()
     f = snap["features"]
@@ -284,6 +286,8 @@ def tick(only=None):
             d = rule_decision(f, holding)
         elif name == "random":
             d = random_decision(holding)
+        elif name not in answers:   # off-quarter for a 30-minute bot: exits already checked, no new decision
+            d = {"action": "hold", "reason": "thinks every 30 min", "skipped": True}
         else:
             d = brain.validate(answers[name], snap["bid"], snap["ask"], bot, FEE, SLIP, MAX_STOP_PCT,
                                brain.MIN_RR_AGGRESSIVE if name in AGGRESSIVE_BOTS else brain.MIN_RR)
@@ -310,9 +314,10 @@ def tick(only=None):
                 action = "hold"
 
         decisions[name] = d
-        con.execute("INSERT INTO decisions(ts,bot,action,detail,features) VALUES(?,?,?,?,?)",
-                    (now, name, action, json.dumps(d, ensure_ascii=False),
-                     json.dumps(ctx, ensure_ascii=False) if name in LLM_BOTS else None))
+        if not d.get("skipped"):
+            con.execute("INSERT INTO decisions(ts,bot,action,detail,features) VALUES(?,?,?,?,?)",
+                        (now, name, action, json.dumps(d, ensure_ascii=False),
+                         json.dumps(ctx, ensure_ascii=False) if name in LLM_BOTS else None))
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
         con.execute("UPDATE bots SET last_tick=? WHERE name=?", (now, name))
         con.execute("INSERT INTO equity VALUES(?,?,?,?)",
