@@ -48,6 +48,19 @@ class ValidateTest(unittest.TestCase):
         self.assertNotIn("trail_to", validate({"action": "hold", "new_stop_price": 85500}, FLAT))
 
 
+class StructureStopTest(unittest.TestCase):
+    def test_tight_stop_is_moved_under_last_hour_low(self):
+        d = brain.validate({"action": "buy", "stop_price": 85900, "take_profit_price": 88000},
+                           86000, 86001, FLAT, FEE, SLIP, MAX_STOP, 0.25, structure_low=85500)
+        self.assertEqual(d["action"], "buy")
+        self.assertAlmostEqual(d["stop_pct"], (1 - 85500 * 0.999 / (86001 * 1.0002)) * 100, places=3)
+
+    def test_wider_stop_is_kept(self):
+        d = brain.validate({"action": "buy", "stop_price": 85000, "take_profit_price": 89000},
+                           86000, 86001, FLAT, FEE, SLIP, MAX_STOP, 0.25, structure_low=85500)
+        self.assertAlmostEqual(d["stop_pct"], (1 - 85000 / (86001 * 1.0002)) * 100, places=3)
+
+
 class IndicatorTest(unittest.TestCase):
     def kl(self, closes):
         return [[i * 60000, c, c + 10, c - 10, c, 1, 0, c, 1, 0.5] for i, c in enumerate(closes)]

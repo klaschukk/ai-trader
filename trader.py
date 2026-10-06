@@ -4,8 +4,8 @@
 Four bots trade BTCUSDT spot (long-only) on a paper balance with real prices,
 real Binance fees and pessimistic fills:
   (haiku ran 10-04..10-06 and was removed to save subscription limits: it mirrored sonnet)
-  sonnet - same playbook and data, Claude Sonnet
-  opus   - same playbook and data, Claude Opus: does a stronger model help?
+  sonnet - same playbook and data, Claude Sonnet (active day-trader with structure stops since 10-06)
+  opus   - same, Claude Opus, 100 paper, thinks every 30 min (active day-trader since 10-06)
   aggro  - Claude Sonnet as an always-in momentum day-trader (target only has to cover costs); added later
   (context, prompt and discipline rules for the three: brain.py)
   rule   - fixed momentum+volume rule, no LLM
@@ -40,7 +40,8 @@ SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
 LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "aggro": "sonnet"}   # bot name -> claude model (via subscription)
 LLM_EVERY_30_MIN = {"opus"}  # heaviest on the subscription limit: thinks at :00 and :30 only
-AGGRESSIVE_BOTS = {"aggro"}  # same data, told to trade actively instead of waiting for A+ setups
+AGGRESSIVE_BOTS = {"aggro"}  # always-in, tight stops of its own choosing
+DAYTRADE_BOTS = {"sonnet", "opus"}  # from 10-06: active day-traders, stops forced under the last-hour low
 MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
 DEFAULT_STOP_PCT = 1.5
@@ -272,7 +273,7 @@ def tick(only=None):
     prompts = {n: brain.build_prompt(con, bots[n], ctx, now, MAX_ENTRIES_PER_DAY) for n in llm_names}
     with ThreadPoolExecutor(max(len(llm_names), 1)) as pool:
         futures = {n: pool.submit(brain.ask, LLM_BOTS[n], prompts[n],
-                                  brain.system_prompt(FEE, SLIP, n in AGGRESSIVE_BOTS), ROOT) for n in llm_names}
+                                  brain.system_prompt(FEE, SLIP, n in AGGRESSIVE_BOTS, n in DAYTRADE_BOTS), ROOT) for n in llm_names}
         answers = {n: fut.result() for n, fut in futures.items()}
 
     # 3) execute
@@ -292,8 +293,10 @@ def tick(only=None):
         elif name not in answers:   # off-quarter for a 30-minute bot: exits already checked, no new decision
             d = {"action": "hold", "reason": "thinks every 30 min", "skipped": True}
         else:
-            d = brain.validate(answers[name], snap["bid"], snap["ask"], bot, FEE, SLIP, MAX_STOP_PCT,
-                               brain.MIN_RR_AGGRESSIVE if name in AGGRESSIVE_BOTS else brain.MIN_RR)
+            min_rr = (brain.MIN_RR_AGGRESSIVE if name in AGGRESSIVE_BOTS
+                      else brain.MIN_RR_DAYTRADE if name in DAYTRADE_BOTS else brain.MIN_RR)
+            d = brain.validate(answers[name], snap["bid"], snap["ask"], bot, FEE, SLIP, MAX_STOP_PCT, min_rr,
+                               ctx["intraday"]["low_last_hour"] if name in DAYTRADE_BOTS else None)
 
         action = d["action"]
         if d.get("trail_to") and holding and action == "hold":

@@ -74,10 +74,23 @@ round-trip cost. Holding 15 minutes to a few hours is normal. Cut losers fast, r
 turns up again, trail the stop as soon as the trade is in profit."""
 MIN_RR_AGGRESSIVE = 0.0   # target must at least pay the round trip
 
+DAYTRADE = """
 
-def system_prompt(fee, slip, aggressive=False):
+STYLE OVERRIDE - you are an ACTIVE intraday day-trader and this overrides the selectivity above.
+Aim to be in a long trade during the day whenever the intraday picture is constructive; stay flat only when
+it is clearly bearish (1h trend down, sellers in control, price below VWAP and falling). You do not need an
+A+ setup, a perfect pullback or a confirmed breakout.
+Stops: put the stop BELOW STRUCTURE - under intraday.low_last_hour (the lowest low of the last four 15m
+candles) or a nearer swing support below it, never inside the normal 15m noise. The code moves any tighter
+stop down to that low. Targets: the next resistance or VWAP-band, at least ~2x the stop distance when the
+room is there. Trail the stop to breakeven once the trade is +1R, then under each new higher 15m low.
+Cut the trade when the 1h structure breaks; re-enter when it turns constructive again."""
+MIN_RR_DAYTRADE = 0.25    # target must clearly exceed the round trip, but no A+ filter
+
+
+def system_prompt(fee, slip, aggressive=False, daytrade=False):
     return (SYSTEM.replace("{FEE_PCT}", f"{fee * 100:g}")
-            .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}")) + (AGGRESSIVE if aggressive else "")
+            .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}")) + (AGGRESSIVE if aggressive else "") + (DAYTRADE if daytrade else "")
 
 
 # ---------------------------------------------------------------- indicators
@@ -211,6 +224,7 @@ def market_context(snap, get, symbol="BTCUSDT"):
                                          "taker_buy_ratio_15m", "taker_buy_ratio_1h", "book_imbalance_top20",
                                          "spread_bps")}
     ctx["intraday"]["vwap_4h"] = round(snap["vwap"])
+    ctx["intraday"]["low_last_hour"] = round(min(float(k[3]) for k in snap["candles"][-60:]))
     ctx["last_16_candles_15m"] = {"columns": ["utc", "open", "high", "low", "close", "volume_btc", "taker_buy_%"],
                                   "rows": candles_15m(snap["candles"])}
     block("derivatives", derivatives)
@@ -282,7 +296,7 @@ def num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else None
 
 
-def validate(d, bid, ask_px, bot, fee, slip, max_stop_pct, min_rr=MIN_RR):
+def validate(d, bid, ask_px, bot, fee, slip, max_stop_pct, min_rr=MIN_RR, structure_low=None):
     """Turn the model's answer into an executable decision; discipline lives here, not in the prompt."""
     if d.get("action") not in ("buy", "sell", "hold"):
         return {"action": "hold", "reason": f"bad LLM output: {json.dumps(d, ensure_ascii=False)[:200]}"}
@@ -294,6 +308,9 @@ def validate(d, bid, ask_px, bot, fee, slip, max_stop_pct, min_rr=MIN_RR):
         if stop is None or stop >= entry:
             stop = entry * (1 - 1.5 / 100)
             d["note"] = "stop missing/invalid -> 1.5%"
+        if structure_low and stop > structure_low * 0.999:   # never inside the last hour's noise
+            stop = structure_low * 0.999
+            d["note"] = f"stop moved under last-hour low {structure_low:.0f}"
         stop = min(max(stop, entry * (1 - max_stop_pct / 100)), entry * (1 - MIN_STOP_PCT / 100))
         risk = entry - stop
         tp = num(d.get("take_profit_price"))
