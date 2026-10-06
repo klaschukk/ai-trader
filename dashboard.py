@@ -23,7 +23,8 @@ import trader
 
 BLOCKS = " ▁▂▃▄▅▆▇█"
 SPARK = "▁▂▃▄▅▆▇█"
-BOT_COLOR = {"haiku": "bright_cyan", "sonnet": "bright_magenta", "opus": "#ff875f", "aggro": "chartreuse1", "rule": "yellow",
+BOT_COLOR = {"haiku": "bright_cyan", "sonnet": "bright_magenta", "opus": "#ff875f", "aggro": "chartreuse1", "swing": "gold1",
+             "range": "turquoise2", "grid": "#af87ff", "rule": "yellow",
              "hold": "dodger_blue1", "random": "grey62"}
 GRADIENT = ["#5f87ff", "#5fafff", "#5fd7ff", "#5fffd7", "#87ff87", "#d7ff5f", "#ffd75f", "#ff875f"]
 BORDER = "#5f5f87"
@@ -211,14 +212,15 @@ def flow_panel(f):
 def gate_panel(rows, con):
     lines = []
     short = {"profit": "profit", ">hold": ">hold", ">rule": ">rule", ">random": ">rnd", "DD<=15%": "DD"}
-    for name in trader.LLM_BOTS:
+    for name in trader.GATED_BOTS:
         checks = trader.gate(rows, name)
         ok_all = all(ok for *_, ok in checks)
-        acts = dict(con.execute("SELECT action, COUNT(*) FROM decisions WHERE bot=? GROUP BY action", (name,)).fetchall())
+        acts = dict(con.execute("SELECT side, COUNT(*) FROM trades WHERE bot=? GROUP BY side", (name,)).fetchall())
+        acts["checks"] = con.execute("SELECT COUNT(*) FROM decisions WHERE bot=?", (name,)).fetchone()[0]
         err = trader.llm_errors(con, name)
         t = Text(f"{name:7}", style=f"bold {BOT_COLOR[name]}")
         t.append(" GO " if ok_all else " NOT YET ", style="bold black on green3" if ok_all else "bold white on red3")
-        t.append_text(Text.assemble(("  ", ""), (str(sum(acts.values())), "white"), (" chk  ", "grey50"),
+        t.append_text(Text.assemble(("  ", ""), (str(acts["checks"]), "white"), (" chk  ", "grey50"),
                                     (f"{acts.get('buy', 0)}↑ ", "green3"), (f"{acts.get('sell', 0)}↓", "red1"),
                                     (f"  {err} err" if err else "", "bold red1")))
         lines.append(t)
@@ -273,7 +275,7 @@ def render(market, size):
     chart_h = max(5, min(12, size.height - 26))
 
     closes = [float(k[4]) for k in snap["candles"]] if snap else []
-    gate_h = 2 * len(trader.LLM_BOTS) + 3
+    gate_h = 2 * len(trader.GATED_BOTS) + 3
     chart = panel(Chart(closes, chart_h), "BTC · last 4h · 1m candles")
     bots = panel(bots_table(rows, price), "bots · paper money")
     flow = panel(flow_panel(snap["features"]) if snap else Text("loading…"), "order flow · live")
@@ -303,6 +305,9 @@ def render(market, size):
         Layout(panel(Text.from_markup(
             "[grey62]haiku sonnet opus[/] Claude, trader playbook\n"
             "[grey62]aggro[/]  Sonnet, trades actively\n"
+            "[grey62]swing[/]  Opus, every 4 h, multi-day\n"
+            "[grey62]range[/]  dip under VWAP -> VWAP, no AI\n"
+            "[grey62]grid[/]   buy every -1%, sell +1%, no AI\n"
             "[grey62]rule[/]   fixed rule, no AI\n"
             "[grey62]hold[/]   just holds BTC = the market itself\n"
             "[grey62]random[/] coin flips\n\n"

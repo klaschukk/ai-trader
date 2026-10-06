@@ -6,6 +6,9 @@ real Binance fees and pessimistic fills:
   (haiku ran 10-04..10-06 and was removed to save subscription limits: it mirrored sonnet)
   sonnet - same playbook and data, Claude Sonnet (active day-trader with structure stops since 10-06)
   opus   - same, Claude Opus, 100 paper, thinks every 30 min (active day-trader since 10-06)
+  swing  - Claude Opus as a swing trader, every 4 h, daily/4h structure, targets 3-6% (added 10-06)
+  range  - mean reversion, no LLM: buys stretched dips under the 4h VWAP, sells at the VWAP (added 10-06)
+  grid   - grid bot, no LLM: a lot at every 1% level down, each sold 1% higher (added 10-06, grid.py)
   aggro  - Claude Sonnet as an always-in momentum day-trader (target only has to cover costs); added later
   (context, prompt and discipline rules for the three: brain.py)
   rule   - fixed momentum+volume rule, no LLM
@@ -30,6 +33,7 @@ from pathlib import Path
 import requests
 
 import brain
+import grid
 import live
 
 SYMBOL = "BTCUSDT"
@@ -38,15 +42,17 @@ START_OVERRIDE = {"opus": 100.0}   # user's call 10-06: opus trades a bigger pap
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
-LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "aggro": "sonnet"}   # bot name -> claude model (via subscription)
-LLM_EVERY_30_MIN = {"opus"}  # heaviest on the subscription limit: thinks at :00 and :30 only
+LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "aggro": "sonnet", "swing": "opus"}   # bot -> claude model
+LLM_EVERY_QUARTERS = {"opus": 2, "swing": 16}   # opus every 30 min, swing every 4 h (subscription limits)
+SWING_BOTS = {"swing"}
 AGGRESSIVE_BOTS = {"aggro"}  # always-in, tight stops of its own choosing
 DAYTRADE_BOTS = {"sonnet", "opus"}  # from 10-06: active day-traders, stops forced under the last-hour low
 MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
 DEFAULT_STOP_PCT = 1.5
 DAILY_LOSS_LIMIT = 0.10    # no new entries after -10% from the day's starting equity
-BOTS = [*LLM_BOTS, "rule", "hold", "random"]
+BOTS = [*LLM_BOTS, "range", "grid", "rule", "hold", "random"]
+GATED_BOTS = [*LLM_BOTS, "range", "grid"]   # candidates for real money; rule/hold/random are only yardsticks
 
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data" / "trader.db"
@@ -231,6 +237,17 @@ def rule_decision(f, holding):
     return {"action": "hold", "reason": "trend intact"}
 
 
+def range_decision(f, holding):
+    """Mean reversion for chop: buy a stretched dip under the 4h VWAP once selling eases, target the VWAP."""
+    if holding:
+        return {"action": "hold", "reason": "waiting for the VWAP"}
+    gap = -f["price_vs_vwap_4h_pct"]
+    if gap >= 0.8 and f["taker_buy_ratio_15m"] >= 0.5 and f["ret_15m_pct"] > -0.25 and f["ret_4h_pct"] > -2.5:
+        return {"action": "buy", "size": 1.0, "stop_pct": 1.2, "take_profit_pct": round(gap, 3),
+                "reason": f"{gap:.2f}% under VWAP, selling eased"}
+    return {"action": "hold", "reason": "no stretch"}
+
+
 def random_decision(holding):
     if random.random() < 1 / 8:
         if holding:
@@ -249,8 +266,9 @@ def llm_errors(con, name):
 def tick(only=None):
     """One decision round. `only` limits it to some bots (used to start a newly added bot right away)."""
     names = [n for n in BOTS if not only or n in only]
-    quarter = datetime.now(timezone.utc).minute // 15
-    llm_names = [n for n in names if n in LLM_BOTS and (only or n not in LLM_EVERY_30_MIN or quarter % 2 == 0)]
+    utc = datetime.now(timezone.utc)
+    quarter = utc.hour * 4 + utc.minute // 15
+    llm_names = [n for n in names if n in LLM_BOTS and (only or quarter % LLM_EVERY_QUARTERS.get(n, 1) == 0)]
     con = db()
     snap = market_snapshot()
     f = snap["features"]
@@ -273,7 +291,7 @@ def tick(only=None):
     prompts = {n: brain.build_prompt(con, bots[n], ctx, now, MAX_ENTRIES_PER_DAY) for n in llm_names}
     with ThreadPoolExecutor(max(len(llm_names), 1)) as pool:
         futures = {n: pool.submit(brain.ask, LLM_BOTS[n], prompts[n],
-                                  brain.system_prompt(FEE, SLIP, n in AGGRESSIVE_BOTS, n in DAYTRADE_BOTS), ROOT) for n in llm_names}
+                                  brain.system_prompt(FEE, SLIP, n in AGGRESSIVE_BOTS, n in DAYTRADE_BOTS, n in SWING_BOTS), ROOT) for n in llm_names}
         answers = {n: fut.result() for n, fut in futures.items()}
 
     # 3) execute
@@ -290,12 +308,20 @@ def tick(only=None):
             d = rule_decision(f, holding)
         elif name == "random":
             d = random_decision(holding)
-        elif name not in answers:   # off-quarter for a 30-minute bot: exits already checked, no new decision
-            d = {"action": "hold", "reason": "thinks every 30 min", "skipped": True}
+        elif name == "range":
+            d = range_decision(f, holding)
+        elif name == "grid":
+            def log_trade(side, px, qty, fee, cash_after, pnl, reason):
+                con.execute("INSERT INTO trades(ts,bot,side,price,qty,fee,cash_after,pnl,reason) "
+                            "VALUES(?,?,?,?,?,?,?,?,?)", (now, "grid", side, px, qty, fee, cash_after, pnl, reason))
+            d = {"action": "hold", "reason": grid.run(con, bot, snap["candles"], f["price"], now, FEE, SLIP, log_trade)}
+        elif name not in answers:   # off-quarter for a slower bot: exits already checked, no new decision
+            d = {"action": "hold", "reason": "not its turn", "skipped": True}
         else:
             min_rr = (brain.MIN_RR_AGGRESSIVE if name in AGGRESSIVE_BOTS
                       else brain.MIN_RR_DAYTRADE if name in DAYTRADE_BOTS else brain.MIN_RR)
-            d = brain.validate(answers[name], snap["bid"], snap["ask"], bot, FEE, SLIP, MAX_STOP_PCT, min_rr,
+            max_stop = brain.SWING_MAX_STOP_PCT if name in SWING_BOTS else MAX_STOP_PCT
+            d = brain.validate(answers[name], snap["bid"], snap["ask"], bot, FEE, SLIP, max_stop, min_rr,
                                ctx["intraday"]["low_last_hour"] if name in DAYTRADE_BOTS else None)
 
         action = d["action"]
@@ -396,7 +422,7 @@ def report():
         win = r["wins"] / r["trades"] * 100 if r["trades"] else 0
         print(f"{name:7}{r['equity']:9.3f}{r['ret']:8.2f}%{r['trades']:8}{win:6.0f}%{r['fees']:7.3f}{r['dd']:7.1f}%")
 
-    for name in LLM_BOTS:
+    for name in GATED_BOTS:
         checks = gate(rows, name)
         print(f"\ngo/no-go for real money - {name}:")
         for _, label, ok in checks:

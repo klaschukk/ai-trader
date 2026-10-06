@@ -87,10 +87,20 @@ room is there. Trail the stop to breakeven once the trade is +1R, then under eac
 Cut the trade when the 1h structure breaks; re-enter when it turns constructive again."""
 MIN_RR_DAYTRADE = 0.25    # target must clearly exceed the round trip, but no A+ filter
 
+SWING = """
 
-def system_prompt(fee, slip, aggressive=False, daytrade=False):
+STYLE OVERRIDE - you are a SWING trader and this overrides the intraday focus above. You are consulted only
+every 4 hours, so ignore 15m noise and trade the daily and 4h structure (daily, last_12_candles_4h, levels).
+Enter when the daily/4h picture offers a move of 3-6% or more: trend continuation after a pullback into
+4h/daily support, or a reclaim of a key daily level. Hold for one to several days. Stop under the 4h/daily
+swing low, typically 1.5-5% away (max 6%). Target the next daily level. Trail the stop under new 4h higher
+lows. Fees barely matter at this horizon; being on the right side of the daily trend does."""
+SWING_MAX_STOP_PCT = 6.0
+
+
+def system_prompt(fee, slip, aggressive=False, daytrade=False, swing=False):
     return (SYSTEM.replace("{FEE_PCT}", f"{fee * 100:g}")
-            .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}")) + (AGGRESSIVE if aggressive else "") + (DAYTRADE if daytrade else "")
+            .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}")) + (AGGRESSIVE if aggressive else "") + (DAYTRADE if daytrade else "") + (SWING if swing else "")
 
 
 # ---------------------------------------------------------------- indicators
@@ -219,6 +229,11 @@ def market_context(snap, get, symbol="BTCUSDT"):
 
     block("daily", daily)
     block("hourly", hourly)
+    block("last_12_candles_4h", lambda: {
+        "columns": ["utc", "open", "high", "low", "close", "volume_btc"],
+        "rows": [[datetime.fromtimestamp(k[0] / 1000, timezone.utc).strftime("%m-%d %H:%M"), round(float(k[1])),
+                  round(float(k[2])), round(float(k[3])), round(float(k[4])), round(float(k[5]))]
+                 for k in get("klines", symbol=symbol, interval="4h", limit=12)]})
     ctx["intraday"] = {k: f[k] for k in ("ret_15m_pct", "ret_1h_pct", "ret_4h_pct", "price_vs_vwap_4h_pct",
                                          "volatility_1h_pct", "volume_15m_vs_4h_avg", "trades_15m_vs_4h_avg",
                                          "taker_buy_ratio_15m", "taker_buy_ratio_1h", "book_imbalance_top20",
