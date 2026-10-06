@@ -34,6 +34,7 @@ import live
 
 SYMBOL = "BTCUSDT"
 START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned real stake
+START_OVERRIDE = {"opus": 100.0}   # user's call 10-06: opus trades a bigger paper account
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
@@ -148,9 +149,11 @@ def db():
         action TEXT, detail TEXT, features TEXT);
     CREATE TABLE IF NOT EXISTS equity(ts INTEGER, bot TEXT, equity REAL, price REAL);
     """)
+    if "start" not in [r[1] for r in con.execute("PRAGMA table_info(bots)")]:
+        con.execute(f"ALTER TABLE bots ADD COLUMN start REAL DEFAULT {START_CASH}")
     for b in BOTS:
-        con.execute("INSERT OR IGNORE INTO bots VALUES(?,?,0,0,0,0,0,'',?,0,0)",
-                    (b, START_CASH, START_CASH))
+        start = START_OVERRIDE.get(b, START_CASH)
+        con.execute("INSERT OR IGNORE INTO bots VALUES(?,?,0,0,0,0,0,'',?,0,0,?)", (b, start, start, start))
     con.commit()   # don't hold the write lock through the slow LLM calls
     return con
 
@@ -353,12 +356,12 @@ def bot_stats(con, bid=None):
             eqs.append(b["cash"] + b["qty"] * bid)
         pnls = [r[0] for r in con.execute("SELECT pnl FROM trades WHERE bot=? AND side='sell'", (name,))]
         fees = con.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE bot=?", (name,)).fetchone()[0]
-        peak, dd = START_CASH, 0.0
+        peak, dd = b["start"], 0.0
         for e in eqs:
             peak = max(peak, e)
             dd = max(dd, 1 - e / peak)
-        eq = eqs[-1] if eqs else START_CASH
-        rows[name] = {"equity": eq, "ret": (eq / START_CASH - 1) * 100, "trades": len(pnls),
+        eq = eqs[-1] if eqs else b["start"]
+        rows[name] = {"equity": eq, "ret": (eq / b["start"] - 1) * 100, "trades": len(pnls), "start": b["start"],
                       "wins": sum(1 for p in pnls if p > 0), "fees": fees, "dd": dd * 100,
                       "history": eqs, "qty": b["qty"], "entry": b["entry"]}
     return rows
@@ -383,7 +386,7 @@ def report():
     if not first:
         print("no ticks yet")
         return
-    print(f"running {(time.time() - first) / 86400:.1f} days, start {START_CASH} USDT per bot\n")
+    print(f"running {(time.time() - first) / 86400:.1f} days, paper money, returns in % of each bot's start\n")
     print(f"{'bot':7}{'equity':>9}{'return':>9}{'trades':>8}{'win%':>7}{'fees':>7}{'maxDD':>8}")
     rows = bot_stats(con)
     for name, r in rows.items():

@@ -139,7 +139,7 @@ def header(snap, first_ts, err, last_ts, live_line):
     now = time.time()
     t = Text()
     t.append(" ◆ AI TRADER ", style="bold black on #87afff")
-    t.append("  paper · BTCUSDT · 20 € per bot   ", style="grey62")
+    t.append("  paper · BTCUSDT   ", style="grey62")
     if snap:
         f = snap["features"]
         t.append(f"BTC {f['price']:,.2f}  ", style="bold white")
@@ -275,7 +275,7 @@ def render(market, size):
     closes = [float(k[4]) for k in snap["candles"]] if snap else []
     gate_h = 2 * len(trader.LLM_BOTS) + 3
     chart = panel(Chart(closes, chart_h), "BTC · last 4h · 1m candles")
-    bots = panel(bots_table(rows, price), "bots · 20 € paper each")
+    bots = panel(bots_table(rows, price), "bots · paper money")
     flow = panel(flow_panel(snap["features"]) if snap else Text("loading…"), "order flow · live")
     gates = panel(gate_panel(rows, con), "go / no-go for real money", "#ffd75f")
 

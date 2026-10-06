@@ -241,7 +241,7 @@ def build_prompt(con, bot, ctx, now, max_entries):
         recent_checks.append({"utc": hhmm(r["ts"]), "action": r["action"], "setup": d.get("setup"),
                               "plan": d.get("plan"), "reason": d.get("reason")})
     account = {
-        "equity_usdt": round(equity, 3), "return_since_start_pct": round((equity / 20 - 1) * 100, 2),
+        "equity_usdt": round(equity, 3), "return_since_start_pct": round((equity / bot["start"] - 1) * 100, 2),
         "closed_trades": len(pnls), "wins": sum(1 for p in pnls if p > 0),
         "cash_usdt": round(bot["cash"], 3),
         "position_btc": bot["qty"],
