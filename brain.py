@@ -44,7 +44,8 @@ Avoid: chasing a big impulsive move, buying into resistance, low-volume drift, r
 
 Risk. The stop goes beyond the level that invalidates the idea (not an arbitrary percent), at most 3% away.
 The target is the next meaningful level; reward:risk after costs must be at least 1.5 (code rejects worse).
-Size: 1.0 only for A+ setups with several confirming factors, 0.5 normal, 0.25 speculative.
+Size (fraction of the account): 1.0 only for A+ setups with several confirming factors, 0.5 strong,
+0.25 normal, 0.1 speculative or probing.
 In a position: hold while the thesis is intact; sell when it is invalidated or momentum clearly fails near
 the target; trail the stop up with new_stop_price to protect gains once the move goes your way (for example
 to breakeven after +1R). Never move a stop down.
@@ -53,7 +54,7 @@ Reply with ONLY one JSON object, no prose and no code fences. All text fields in
 {"analysis": "3-6 short sentences: regime, levels, flow, positioning, conclusion",
  "setup": "trend-pullback" | "breakout" | "reclaim" | "range-long" | "none",
  "action": "buy" | "sell" | "hold",
- "size": 0.25 | 0.5 | 1.0,
+ "size": 0.1 | 0.25 | 0.5 | 1.0,
  "stop_price": number,
  "take_profit_price": number,
  "new_stop_price": number or null,
@@ -336,7 +337,7 @@ def validate(d, bid, ask_px, bot, fee, slip, max_stop_pct, min_rr=MIN_RR, struct
         d["rr_after_costs"] = round(rr, 2)
         if rr < min_rr:
             return dict(d, action="hold", blocked=f"reward:risk {rr:.2f} < {min_rr}")
-        d["size"] = d.get("size") if d.get("size") in (0.25, 0.5, 1.0, 1) else 0.5
+        d["size"] = d.get("size") if d.get("size") in (0.1, 0.25, 0.5, 1.0, 1) else 0.25
         d["stop_pct"] = round((1 - stop / entry) * 100, 4)
         d["take_profit_pct"] = round((tp / entry - 1) * 100, 4)
     if holding:

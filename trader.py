@@ -5,7 +5,7 @@ Four bots trade BTCUSDT spot (long-only) on a paper balance with real prices,
 real Binance fees and pessimistic fills:
   (haiku ran 10-04..10-06 and was removed to save subscription limits: it mirrored sonnet)
   sonnet - same playbook and data, Claude Sonnet (active day-trader with structure stops since 10-06)
-  opus   - same, Claude Opus, 100 paper, thinks every 30 min (active day-trader since 10-06)
+  opus   - same, Claude Opus, 1000 paper, thinks every 30 min (active day-trader since 10-06)
   swing  - Claude Opus as a swing trader, every 4 h, daily/4h structure, targets 3-6% (added 10-06)
   range  - mean reversion, no LLM: buys stretched dips under the 4h VWAP, sells at the VWAP (added 10-06)
   grid   - grid bot, no LLM: a lot at every 1% level down, each sold 1% higher (added 10-06, grid.py)
@@ -38,7 +38,7 @@ import live
 
 SYMBOL = "BTCUSDT"
 START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned real stake
-START_OVERRIDE = {"opus": 100.0}   # user's call 10-06: opus trades a bigger paper account
+START_OVERRIDE = {"opus": 1000.0}  # user's call: 100 on 10-06, 1000 on 10-07 (history scaled x10)
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
