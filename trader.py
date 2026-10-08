@@ -11,6 +11,7 @@ real Binance fees and pessimistic fills:
   grid   - grid bot, no LLM: a lot at every 1% level down, each sold 1% higher (added 10-06, grid.py)
   multi  - Claude Sonnet day-trading a basket of 7 coins, picks the best setup, one position at a time (10-08)
   rotate - no LLM: buys the coin with the strongest momentum + volume, sells when it loses the VWAP (10-08)
+  degen  - PAPER ONLY: Claude Opus on perpetual futures, long or short, leverage up to 10x, 7 coins (10-08)
   (aggro, an always-in Sonnet with tight stops, ran 10-05..10-08: -7% mostly fees, retired)
   (context, prompt and discipline rules for the three: brain.py)
   rule   - fixed momentum+volume rule, no LLM
@@ -36,27 +37,30 @@ import requests
 
 import brain
 import grid
+import perp
 import live
 
 SYMBOL = "BTCUSDT"
 COINS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT"]
 START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned real stake
-START_OVERRIDE = {"opus": 1000.0, "multi": 100.0, "rotate": 100.0}  # opus: 100 on 10-06, 1000 on 10-07
+START_OVERRIDE = {"opus": 1000.0, "multi": 100.0, "rotate": 100.0, "degen": 100.0}  # opus: 100 on 10-06, 1000 on 10-07
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
-LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "swing": "opus", "multi": "sonnet"}   # bot -> claude model
-LLM_EVERY_QUARTERS = {"opus": 2, "swing": 16}   # opus every 30 min, swing every 4 h (subscription limits)
+LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "swing": "opus", "multi": "sonnet", "degen": "opus"}  # bot -> model
+LLM_EVERY_QUARTERS = {"opus": 2, "swing": 16, "degen": 2}   # opus every 30 min, swing every 4 h (subscription limits)
 SWING_BOTS = {"swing"}
 AGGRESSIVE_BOTS = set()  # aggro retired 10-08
-MULTI_BOTS = {"multi", "rotate"}   # trade any of COINS, one position at a time
+MULTI_BOTS = {"multi", "rotate", "degen"}   # trade any of COINS, one position at a time
+PERP_BOTS = {"degen"}   # paper-only leveraged long/short (perp.py); never mirrored to real money
+MIN_RR_PERP = 1.2
 DAYTRADE_BOTS = {"sonnet", "opus", "multi"}  # from 10-06: active day-traders, stops forced under the last-hour low
 MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
 DEFAULT_STOP_PCT = 1.5
 DAILY_LOSS_LIMIT = 0.10    # no new entries after -10% from the day's starting equity
 BOTS = [*LLM_BOTS, "rotate", "range", "grid", "rule", "hold", "random"]
-GATED_BOTS = [*LLM_BOTS, "rotate", "range", "grid"]   # candidates for real money; rule/hold/random are only yardsticks
+GATED_BOTS = [*[b for b in LLM_BOTS if b not in PERP_BOTS], "rotate", "range", "grid"]   # candidates for real money; rule/hold/random are only yardsticks
 
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data" / "trader.db"
@@ -286,6 +290,67 @@ def random_decision(holding):
     return {"action": "hold", "reason": "coin flip"}
 
 
+def perp_prompt(con, bot, ctx, now, price):
+    """The basket prompt plus the open perp position seen as a futures trader sees it."""
+    p = json.loads(brain.build_prompt(con, bot, ctx, now, MAX_ENTRIES_PER_DAY, price=price))
+    pos = perp.position(con, bot["name"])
+    acc = p["my_account"]
+    for k in ("unrealized_pnl_pct", "entry_price_incl_fee", "position_btc", "cash_usdt"):
+        acc.pop(k, None)
+    if pos:
+        sign = 1 if pos["side"] == "long" else -1
+        liq = pos["entry"] * (1 - sign / pos["lev"] + sign * perp.MAINT)
+        acc["perp_position"] = {"symbol": pos["symbol"], "side": pos["side"], "leverage": pos["lev"],
+                                "entry": brain.sig(pos["entry"]), "margin_usdt": round(pos["margin"], 2),
+                                "pnl_on_margin_pct": round(sign * (price / pos["entry"] - 1) * pos["lev"] * 100, 2),
+                                "stop": brain.sig(pos["stop"]), "take_profit": brain.sig(pos["tp"]),
+                                "liquidation": brain.sig(liq)}
+    return json.dumps(p, ensure_ascii=False, separators=(",", ":"))
+
+
+def perp_decision(con, bot, answer, snaps, bsnap):
+    pos = perp.position(con, bot["name"])
+    act = str(answer.get("action", "")).lower()
+    sym = bot["symbol"]
+    if act in ("long", "short", "buy") and not pos:
+        picked = brain.pick_symbol(dict(answer, action="buy"), False, sym, [c for c in COINS if c in snaps])
+        if picked["action"] != "buy":
+            return picked, bsnap
+        sym = picked["symbol"]
+    cs = snaps.get(sym, bsnap)
+    lows = min(float(k[3]) for k in cs["candles"][-60:])
+    highs = max(float(k[2]) for k in cs["candles"][-60:])
+    d = perp.validate(answer, cs["bid"], cs["ask"], lows, highs, pos["side"] if pos else None, MIN_RR_PERP)
+    d["symbol"] = sym
+    if pos and d["action"] == "hold":
+        new = d.get("new_stop_price")
+        if isinstance(new, (int, float)) and new > 0:
+            better = new > pos["stop"] and new < cs["bid"] * 0.999 if pos["side"] == "long" \
+                else new < pos["stop"] and new > cs["ask"] * 1.001
+            if better:
+                d["trail_to"] = new
+    return d, cs
+
+
+def run_perp(con, bot, d, cs, eq, now):
+    action = d["action"]
+    if action in ("long", "short"):
+        if bot["entries_today"] >= MAX_ENTRIES_PER_DAY:
+            d["blocked"] = "daily entry limit"
+            return "hold"
+        perp.open_position(con, bot, d["symbol"], action, d["leverage"], float(d["size"]),
+                           cs["ask"] if action == "long" else cs["bid"], d["stop"], d["tp"], SLIP, now,
+                           d.get("reason", ""))
+    elif action == "close":
+        pos = perp.position(con, bot["name"])
+        perp.close_position(con, bot, cs["bid"] if pos["side"] == "long" else cs["ask"], SLIP, now,
+                            d.get("reason", "")[:80])
+    elif d.get("trail_to"):
+        con.execute("UPDATE perp_pos SET stop=? WHERE bot=?", (d["trail_to"], bot["name"]))
+        con.execute("UPDATE bots SET stop=? WHERE name=?", (d["trail_to"], bot["name"]))
+    return action
+
+
 def llm_errors(con, name):
     return con.execute("SELECT COUNT(*) FROM decisions WHERE bot=? AND (detail LIKE '%LLM error%' "
                        "OR detail LIKE '%bad LLM output%')", (name,)).fetchone()[0]
@@ -319,7 +384,10 @@ def tick(only=None):
     # 1) exits and day roll for everyone, so the models see their real position
     for name in names:
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
-        check_exits(con, bot, snap_of(bot)["candles"], now)
+        if name in PERP_BOTS:
+            perp.check_exits(con, bot, snap_of(bot)["candles"], SLIP, now)
+        else:
+            check_exits(con, bot, snap_of(bot)["candles"], now)
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
         if bot["day"] != today:
             eq = bot["cash"] + bot["qty"] * snap_of(bot)["bid"]
@@ -329,10 +397,12 @@ def tick(only=None):
 
     # 2) all models think at the same time on the same picture of the market
     ctx = brain.market_context(snap, get, SYMBOL)
-    multi_ctx = brain.multi_context(snaps, get, COINS) if {"multi"} & set(llm_names) else None
+    multi_ctx = brain.multi_context(snaps, get, COINS) if {"multi", "degen"} & set(llm_names) else None
     prompts = {}
     for n in llm_names:
-        if n in MULTI_BOTS:
+        if n in PERP_BOTS:
+            prompts[n] = perp_prompt(con, bots[n], multi_ctx, now, snap_of(bots[n])["features"]["price"])
+        elif n in MULTI_BOTS:
             prompts[n] = brain.build_prompt(con, bots[n], multi_ctx, now, MAX_ENTRIES_PER_DAY,
                                             price=snap_of(bots[n])["features"]["price"])
         else:
@@ -340,7 +410,8 @@ def tick(only=None):
     with ThreadPoolExecutor(max(len(llm_names), 1)) as pool:
         futures = {n: pool.submit(brain.ask, LLM_BOTS[n], prompts[n],
                                   brain.system_prompt(FEE, SLIP, n in AGGRESSIVE_BOTS, n in DAYTRADE_BOTS,
-                                                      n in SWING_BOTS, n in MULTI_BOTS), ROOT) for n in llm_names}
+                                                      n in SWING_BOTS, n in MULTI_BOTS, n in PERP_BOTS), ROOT)
+                   for n in llm_names}
         answers = {n: fut.result() for n, fut in futures.items()}
 
     # 3) execute
@@ -374,16 +445,23 @@ def tick(only=None):
                       else brain.MIN_RR_DAYTRADE if name in DAYTRADE_BOTS else brain.MIN_RR)
             max_stop = brain.SWING_MAX_STOP_PCT if name in SWING_BOTS else MAX_STOP_PCT
             answer = answers[name]
-            if name in MULTI_BOTS:
+            if name in PERP_BOTS:
+                d, bsnap = perp_decision(con, bot, answer, snaps, bsnap)
+            elif name in MULTI_BOTS:
                 answer = brain.pick_symbol(answer, holding, bot["symbol"], [c for c in COINS if c in snaps])
                 bsnap = snaps.get(answer.get("symbol"), bsnap)
-            d = brain.validate(answer, bsnap["bid"], bsnap["ask"], bot, FEE, SLIP, max_stop, min_rr,
-                               min(float(k[3]) for k in bsnap["candles"][-60:]) if name in DAYTRADE_BOTS else None)
+            if name not in PERP_BOTS:
+                d = brain.validate(answer, bsnap["bid"], bsnap["ask"], bot, FEE, SLIP, max_stop, min_rr,
+                                   min(float(k[3]) for k in bsnap["candles"][-60:]) if name in DAYTRADE_BOTS else None)
 
         action = d["action"]
-        if name in MULTI_BOTS and action == "buy":
+        if name in PERP_BOTS:
+            action = run_perp(con, bot, d, bsnap, eq, now)
+        elif name in MULTI_BOTS and action == "buy":
             bsnap = snaps.get(d.get("symbol"), bsnap)
-        if d.get("trail_to") and holding and action == "hold":
+        if name in PERP_BOTS:
+            pass
+        elif d.get("trail_to") and holding and action == "hold":
             con.execute("UPDATE bots SET stop=? WHERE name=?", (d["trail_to"], name))
         if action == "buy":
             blocked = None
@@ -425,7 +503,9 @@ def tick(only=None):
               + (f" [stop -> {d['trail_to']:.4g}]" if d.get("trail_to") else ""))
 
     cfg = live.load_env()
-    if cfg["LIVE_ENABLED"] == "1":
+    if cfg["LIVE_ENABLED"] == "1" and cfg["LIVE_FOLLOW"] in PERP_BOTS:
+        print(f"{datetime.now(timezone.utc):%m-%d %H:%M} live   refused: {cfg['LIVE_FOLLOW']} is a paper-only leverage bot")
+    elif cfg["LIVE_ENABLED"] == "1":
         follow = cfg["LIVE_FOLLOW"]
         lv = live.Live(con, cfg)
         try:
@@ -449,7 +529,7 @@ def bot_stats(con, bid=None):
         eqs = [r[0] for r in con.execute("SELECT equity FROM equity WHERE bot=? ORDER BY ts", (name,))]
         if prices.get(b["symbol"]) or (b["qty"] == 0 and prices):
             eqs.append(b["cash"] + b["qty"] * prices.get(b["symbol"], 0))
-        pnls = [r[0] for r in con.execute("SELECT pnl FROM trades WHERE bot=? AND side='sell'", (name,))]
+        pnls = [r[0] for r in con.execute("SELECT pnl FROM trades WHERE bot=? AND side IN ('sell','cover')", (name,))]
         fees = con.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE bot=?", (name,)).fetchone()[0]
         peak, dd = b["start"], 0.0
         for e in eqs:

@@ -24,7 +24,7 @@ import trader
 BLOCKS = " ▁▂▃▄▅▆▇█"
 SPARK = "▁▂▃▄▅▆▇█"
 BOT_COLOR = {"haiku": "bright_cyan", "sonnet": "bright_magenta", "opus": "#ff875f", "aggro": "chartreuse1", "swing": "gold1",
-             "multi": "#ff5fd7", "rotate": "#87d75f",
+             "multi": "#ff5fd7", "rotate": "#87d75f", "degen": "red1",
              "range": "turquoise2", "grid": "#af87ff", "rule": "yellow",
              "hold": "dodger_blue1", "random": "grey62"}
 GRADIENT = ["#5f87ff", "#5fafff", "#5fd7ff", "#5fffd7", "#87ff87", "#d7ff5f", "#ffd75f", "#ff875f"]
@@ -168,7 +168,8 @@ def header(snap, first_ts, err, last_ts, live_line):
     return Panel(t, border_style=BORDER, box=box.ROUNDED, padding=(0, 0))
 
 
-def bots_table(rows, prices):
+def bots_table(rows, prices, perps=None):
+    perps = perps or {}
     tb = Table(box=box.SIMPLE_HEAD, expand=True, header_style="bold #87afff", pad_edge=False)
     for col, just in [("bot", "left"), ("equity", "right"), ("return", "right"), ("position", "left"),
                       ("trades", "right"), ("win", "right"), ("fees", "right"), ("maxDD", "right"),
@@ -182,7 +183,13 @@ def bots_table(rows, prices):
         if name == best and r["ret"] != 0:
             label.append(" ♛", style="gold1")
         price = prices.get(r["symbol"])
-        if r["qty"] > 0 and price:
+        if name in perps and price:
+            p = perps[name]
+            sign = 1 if p["side"] == "long" else -1
+            pos = Text(f"{p['side'].upper()} x{p['lev']:g} {r['symbol'][:-4]} ",
+                       style="bold green3" if sign > 0 else "bold red1")
+            pos.append_text(pct(sign * (price / p["entry"] - 1) * p["lev"] * 100))
+        elif r["qty"] > 0 and price:
             coin = "" if r["symbol"] == trader.SYMBOL else r["symbol"][:-4] + " "
             pos = Text(f"IN {coin}", style="bold green3")
             pos.append_text(pct((price / r["entry"] - 1) * 100))
@@ -258,7 +265,8 @@ def log_panel(con, limit):
         coin = "" if r["symbol"] == trader.SYMBOL else r["symbol"][:-4] + " "
         note = f"{coin}@ {r['price']:,.6g}" + (f"  pnl {r['pnl']:+.3f}" if r["side"] == "sell" else "") + f"  {r['reason']}"
         events.append((r["ts"], r["bot"], r["side"], note, None))
-    style = {"buy": "bold green3", "sell": "bold red1", "hold": "grey50"}
+    style = {"buy": "bold green3", "sell": "bold red1", "hold": "grey50", "long": "bold green3",
+             "short": "bold red1", "close": "bold yellow", "cover": "bold yellow"}
     for ts, bot, action, reason, blocked in sorted(events, reverse=True)[:limit]:
         tb.add_row(datetime.fromtimestamp(ts).strftime("%d %H:%M"), Text(bot, style=BOT_COLOR[bot]),
                    Text(action.upper(), style=style.get(action, "white")),
@@ -272,6 +280,13 @@ def read_db():
     con = sqlite3.connect(f"file:{trader.DB}?mode=ro", uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     return con
+
+
+def read_perps(con):
+    try:
+        return {r["bot"]: dict(r) for r in con.execute("SELECT * FROM perp_pos")}
+    except sqlite3.Error:
+        return {}
 
 
 def render(market, size):
@@ -288,7 +303,7 @@ def render(market, size):
     closes = [float(k[4]) for k in snap["candles"]] if snap else []
     gate_h = 2 * len(trader.GATED_BOTS) + 3
     chart = panel(Chart(closes, chart_h), "BTC · last 4h · 1m candles")
-    bots = panel(bots_table(rows, prices), "bots · paper money")
+    bots = panel(bots_table(rows, prices, read_perps(con)), "bots · paper money")
     flow = panel(flow_panel(snap["features"]) if snap else Text("loading…"), "order flow · live")
     gates = panel(gate_panel(rows, con), "go / no-go for real money", "#ffd75f")
 
@@ -317,6 +332,7 @@ def render(market, size):
             "[grey62]haiku sonnet opus[/] Claude, trader playbook\n"
             "[grey62]multi[/]  Sonnet, 7 coins, picks the best\n"
             "[grey62]rotate[/] strongest coin, no AI\n"
+            "[red1]degen[/]  Opus, long/short x10, PAPER ONLY\n"
             "[grey62]swing[/]  Opus, every 4 h, multi-day\n"
             "[grey62]range[/]  dip under VWAP -> VWAP, no AI\n"
             "[grey62]grid[/]   buy every -1%, sell +1%, no AI\n"

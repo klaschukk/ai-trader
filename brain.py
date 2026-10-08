@@ -110,10 +110,27 @@ market.coins (e.g. "SOLUSDT"). "sell" always sells the coin you hold; new_stop_p
 All prices you write must be in the chosen coin's own units."""
 
 
-def system_prompt(fee, slip, aggressive=False, daytrade=False, swing=False, multi=False):
+DEGEN = """
+
+PERPETUAL FUTURES MODE (paper) - this overrides "long-only", the spot cost figures and the action list above.
+You trade USDT perpetual futures on the basket: you may go LONG or SHORT, with leverage 1-10x, one position
+at a time. Fees are 0.05% per side (round trip ~0.14% with slippage). Your mandate: grow the account fast,
+fearless but rational. Trade WITH the 1h/4h trend: short weak coins in downtrends, long strong coins in
+uptrends; shorting a falling market is as valid as buying a rising one. Funding (market.coins.*.funding) shows
+crowding: strongly positive = crowded longs, negative = crowded shorts.
+Sizing: "size" is the fraction of the account used as margin (0.1, 0.25, 0.5, 1.0); exposure = size x leverage.
+Liquidation sits roughly 1/leverage away; the code lowers your leverage so the stop always fires well before
+liquidation, so a wide stop means lower leverage. Long stops go under the last-hour low, short stops above
+the last-hour high (the code enforces it). Reward:risk after costs must be at least 1.2.
+Actions: "long", "short", "close" (closes the open position), "hold" (may carry new_stop_price to trail).
+For long/short include "symbol", "leverage", "size", "stop_price", "take_profit_price" in that coin's units."""
+
+
+def system_prompt(fee, slip, aggressive=False, daytrade=False, swing=False, multi=False, degen=False):
     return (SYSTEM.replace("{FEE_PCT}", f"{fee * 100:g}")
             .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}")) + (AGGRESSIVE if aggressive else "") \
-        + (DAYTRADE if daytrade else "") + (SWING if swing else "") + (MULTI if multi else "")
+        + (DAYTRADE if daytrade and not degen else "") + (SWING if swing else "") + (MULTI if multi else "") \
+        + (DEGEN if degen else "")
 
 
 def sig(x, n=6):
@@ -274,7 +291,7 @@ def build_prompt(con, bot, ctx, now, max_entries, price=None):
     holding = bot["qty"] > 0
     trades = con.execute("SELECT ts, side, price, pnl, reason FROM trades WHERE bot=? ORDER BY id DESC LIMIT 6",
                          (bot["name"],)).fetchall()
-    pnls = [r[0] for r in con.execute("SELECT pnl FROM trades WHERE bot=? AND side='sell'", (bot["name"],))]
+    pnls = [r[0] for r in con.execute("SELECT pnl FROM trades WHERE bot=? AND side IN ('sell','cover')", (bot["name"],))]
     checks = con.execute("SELECT ts, action, detail FROM decisions WHERE bot=? ORDER BY id DESC LIMIT 4",
                          (bot["name"],)).fetchall()
     equity = bot["cash"] + bot["qty"] * price
@@ -397,6 +414,14 @@ def multi_context(snaps, get, coins):
                 ctx["coins"][c] = coin_summary(snaps[c], get)
             except Exception as e:
                 ctx["coins"][c] = f"unavailable ({type(e).__name__})"
+    try:   # perp funding per coin, one request for all symbols
+        funding = {x["symbol"]: float(x["lastFundingRate"]) * 100
+                   for x in requests.get(f"{FAPI}/fapi/v1/premiumIndex", timeout=10).json()}
+        for c, summary in ctx["coins"].items():
+            if isinstance(summary, dict) and c in funding:
+                summary["funding_pct_8h"] = round(funding[c], 4)
+    except Exception:
+        pass
     btc = snaps.get("BTCUSDT")
     if btc:
         ctx["btc"] = {k: btc["features"].get(k) for k in ("ret_1h_pct", "ret_4h_pct", "ret_24h_pct", "fear_greed_index")}
