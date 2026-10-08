@@ -24,6 +24,7 @@ import trader
 BLOCKS = " ▁▂▃▄▅▆▇█"
 SPARK = "▁▂▃▄▅▆▇█"
 BOT_COLOR = {"haiku": "bright_cyan", "sonnet": "bright_magenta", "opus": "#ff875f", "aggro": "chartreuse1", "swing": "gold1",
+             "multi": "#ff5fd7", "rotate": "#87d75f",
              "range": "turquoise2", "grid": "#af87ff", "rule": "yellow",
              "hold": "dodger_blue1", "random": "grey62"}
 GRADIENT = ["#5f87ff", "#5fafff", "#5fd7ff", "#5fffd7", "#87ff87", "#d7ff5f", "#ffd75f", "#ff875f"]
@@ -97,13 +98,15 @@ class Market:
     """Background poller so the screen never freezes on a slow request."""
 
     def __init__(self):
-        self.snap, self.error, self.at = None, None, 0
+        self.snap, self.error, self.at, self.prices = None, None, 0, {}
         threading.Thread(target=self.loop, daemon=True).start()
 
     def loop(self):
         while True:
             try:
                 self.snap, self.error, self.at = trader.market_snapshot(), None, time.time()
+                book = trader.get("ticker/bookTicker", symbols=json.dumps(trader.COINS, separators=(",", ":")))
+                self.prices = {t["symbol"]: float(t["bidPrice"]) for t in book}
             except Exception as e:
                 self.error = f"{type(e).__name__}"
             time.sleep(REFRESH_MARKET)
@@ -165,7 +168,7 @@ def header(snap, first_ts, err, last_ts, live_line):
     return Panel(t, border_style=BORDER, box=box.ROUNDED, padding=(0, 0))
 
 
-def bots_table(rows, price):
+def bots_table(rows, prices):
     tb = Table(box=box.SIMPLE_HEAD, expand=True, header_style="bold #87afff", pad_edge=False)
     for col, just in [("bot", "left"), ("equity", "right"), ("return", "right"), ("position", "left"),
                       ("trades", "right"), ("win", "right"), ("fees", "right"), ("maxDD", "right"),
@@ -178,8 +181,10 @@ def bots_table(rows, price):
         label.append(name, style=f"bold {c}")
         if name == best and r["ret"] != 0:
             label.append(" ♛", style="gold1")
+        price = prices.get(r["symbol"])
         if r["qty"] > 0 and price:
-            pos = Text("IN  ", style="bold green3")
+            coin = "" if r["symbol"] == trader.SYMBOL else r["symbol"][:-4] + " "
+            pos = Text(f"IN {coin}", style="bold green3")
             pos.append_text(pct((price / r["entry"] - 1) * 100))
         else:
             pos = Text("cash", style="grey50")
@@ -244,11 +249,14 @@ def log_panel(con, limit):
                          % ",".join("?" * len(trader.LLM_BOTS)), (*trader.LLM_BOTS, limit)):
         d = json.loads(r["detail"])
         setup = f"[{d['setup']}] " if d.get("setup") and d.get("setup") != "none" else ""
+        if r["action"] in ("buy", "sell") and d.get("symbol") and d["symbol"] != trader.SYMBOL:
+            setup = d["symbol"][:-4] + " " + setup
         events.append((r["ts"], r["bot"], r["action"], setup + d.get("reason", ""), d.get("blocked")))
-    for r in con.execute("SELECT ts, bot, side, price, pnl, reason FROM trades WHERE bot NOT IN (%s) "
+    for r in con.execute("SELECT ts, bot, side, price, pnl, reason, symbol FROM trades WHERE bot NOT IN (%s) "
                          "ORDER BY id DESC LIMIT ?" % ",".join("?" * len(trader.LLM_BOTS)),
                          (*trader.LLM_BOTS, limit)):
-        note = f"@ {r['price']:,.0f}" + (f"  pnl {r['pnl']:+.3f}" if r["side"] == "sell" else "") + f"  {r['reason']}"
+        coin = "" if r["symbol"] == trader.SYMBOL else r["symbol"][:-4] + " "
+        note = f"{coin}@ {r['price']:,.6g}" + (f"  pnl {r['pnl']:+.3f}" if r["side"] == "sell" else "") + f"  {r['reason']}"
         events.append((r["ts"], r["bot"], r["side"], note, None))
     style = {"buy": "bold green3", "sell": "bold red1", "hold": "grey50"}
     for ts, bot, action, reason, blocked in sorted(events, reverse=True)[:limit]:
@@ -270,14 +278,17 @@ def render(market, size):
     con = read_db()
     snap = market.snap
     first, last = con.execute("SELECT MIN(ts), MAX(ts) FROM equity").fetchone()
-    rows = trader.bot_stats(con, snap["bid"] if snap else None)
+    prices = dict(getattr(market, "prices", {}) or {})
+    if snap:
+        prices.setdefault(trader.SYMBOL, snap["bid"])
+    rows = trader.bot_stats(con, prices or None)
     price = snap["features"]["price"] if snap else None
     chart_h = max(5, min(12, size.height - 26))
 
     closes = [float(k[4]) for k in snap["candles"]] if snap else []
     gate_h = 2 * len(trader.GATED_BOTS) + 3
     chart = panel(Chart(closes, chart_h), "BTC · last 4h · 1m candles")
-    bots = panel(bots_table(rows, price), "bots · paper money")
+    bots = panel(bots_table(rows, prices), "bots · paper money")
     flow = panel(flow_panel(snap["features"]) if snap else Text("loading…"), "order flow · live")
     gates = panel(gate_panel(rows, con), "go / no-go for real money", "#ffd75f")
 
@@ -304,7 +315,8 @@ def render(market, size):
         Layout(gates, size=gate_h),
         Layout(panel(Text.from_markup(
             "[grey62]haiku sonnet opus[/] Claude, trader playbook\n"
-            "[grey62]aggro[/]  Sonnet, trades actively\n"
+            "[grey62]multi[/]  Sonnet, 7 coins, picks the best\n"
+            "[grey62]rotate[/] strongest coin, no AI\n"
             "[grey62]swing[/]  Opus, every 4 h, multi-day\n"
             "[grey62]range[/]  dip under VWAP -> VWAP, no AI\n"
             "[grey62]grid[/]   buy every -1%, sell +1%, no AI\n"

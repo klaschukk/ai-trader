@@ -99,9 +99,26 @@ lows. Fees barely matter at this horizon; being on the right side of the daily t
 SWING_MAX_STOP_PCT = 6.0
 
 
-def system_prompt(fee, slip, aggressive=False, daytrade=False, swing=False):
+MULTI = """
+
+BASKET - you trade several liquid coins (market.coins), not only BTC. Hold at most ONE position at a time.
+Each check, compare the coins and pick the one with the clearest constructive intraday setup and the most room
+to its next resistance. Altcoins move 1.5-3x more than BTC, so targets beyond the round-trip cost are easier,
+but their stops must sit under their own structure (the code enforces each coin's last-hour low).
+BTC leads: avoid buying altcoins while BTC is dumping (market.btc). Every buy must name "symbol" exactly as in
+market.coins (e.g. "SOLUSDT"). "sell" always sells the coin you hold; new_stop_price is in that coin's price.
+All prices you write must be in the chosen coin's own units."""
+
+
+def system_prompt(fee, slip, aggressive=False, daytrade=False, swing=False, multi=False):
     return (SYSTEM.replace("{FEE_PCT}", f"{fee * 100:g}")
-            .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}")) + (AGGRESSIVE if aggressive else "") + (DAYTRADE if daytrade else "") + (SWING if swing else "")
+            .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}")) + (AGGRESSIVE if aggressive else "") \
+        + (DAYTRADE if daytrade else "") + (SWING if swing else "") + (MULTI if multi else "")
+
+
+def sig(x, n=6):
+    """Round to significant digits so 0.1234 DOGE and 86000 BTC both stay readable."""
+    return float(f"{x:.{n}g}")
 
 
 # ---------------------------------------------------------------- indicators
@@ -136,8 +153,8 @@ def swing_levels(kl, price, width=2):
             highs.append(h)
         if low <= min(float(k[3]) for k in window):
             lows.append(low)
-    res = sorted({round(h) for h in highs if h > price})[:3]
-    sup = sorted({round(low) for low in lows if low < price}, reverse=True)[:3]
+    res = sorted({sig(h) for h in highs if h > price})[:3]
+    sup = sorted({sig(low) for low in lows if low < price}, reverse=True)[:3]
     return res, sup
 
 
@@ -252,8 +269,8 @@ def market_context(snap, get, symbol="BTCUSDT"):
 
 # ---------------------------------------------------------------- prompt / call / validation
 
-def build_prompt(con, bot, ctx, now, max_entries):
-    price = ctx["price"]
+def build_prompt(con, bot, ctx, now, max_entries, price=None):
+    price = price or ctx["price"]
     holding = bot["qty"] > 0
     trades = con.execute("SELECT ts, side, price, pnl, reason FROM trades WHERE bot=? ORDER BY id DESC LIMIT 6",
                          (bot["name"],)).fetchall()
@@ -278,11 +295,11 @@ def build_prompt(con, bot, ctx, now, max_entries):
         "entries_used_today": f"{bot['entries_today']}/{max_entries}",
     }
     if holding:
-        account |= {"entry_price_incl_fee": round(bot["entry"], 1),
+        account |= {"holding_symbol": bot["symbol"], "entry_price_incl_fee": sig(bot["entry"]),
                     "unrealized_pnl_pct": round((price / bot["entry"] - 1) * 100, 3),
-                    "stop_price": round(bot["stop"], 1), "take_profit_price": round(bot["tp"], 1) or None,
+                    "stop_price": sig(bot["stop"]), "take_profit_price": sig(bot["tp"]) or None,
                     "minutes_in_position": round((now - bot["entry_ts"]) / 60)}
-    account["my_recent_trades"] = [{"utc": hhmm(r["ts"]), "side": r["side"], "price": round(r["price"], 1),
+    account["my_recent_trades"] = [{"utc": hhmm(r["ts"]), "side": r["side"], "price": sig(r["price"]),
                                     "pnl_usdt": round(r["pnl"], 4), "note": r["reason"][:80]} for r in trades]
     return json.dumps({"market": ctx, "my_account": account, "my_recent_checks": recent_checks},
                       ensure_ascii=False, separators=(",", ":"))
@@ -344,4 +361,59 @@ def validate(d, bid, ask_px, bot, fee, slip, max_stop_pct, min_rr=MIN_RR, struct
         new_stop = num(d.get("new_stop_price"))
         if new_stop and new_stop > bot["stop"] and new_stop < bid * 0.999:
             d["trail_to"] = new_stop
+    return d
+
+
+# ---------------------------------------------------------------- basket of coins
+
+def coin_summary(snap, get):
+    """Compact per-coin picture for the basket bot: intraday flow plus 1h trend and levels."""
+    f = snap["features"]
+    price = f["price"]
+    kh = get("klines", symbol=snap["symbol"], interval="1h", limit=73)
+    closes = [float(k[4]) for k in kh]
+    e20, e50 = ema(closes, 20), ema(closes, 50)
+    res, sup = swing_levels(kh, price)
+    return {
+        "price": sig(price), "ret_15m_pct": f["ret_15m_pct"], "ret_1h_pct": f["ret_1h_pct"],
+        "ret_4h_pct": f["ret_4h_pct"], "ret_24h_pct": f["ret_24h_pct"],
+        "trend_1h": "up" if price > e20 > e50 else "down" if price < e20 < e50 else "mixed",
+        "ema20_1h": sig(e20), "ema50_1h": sig(e50), "efficiency_24h": round(efficiency(closes[-24:]), 2),
+        "atr14_1h_pct": round(atr_pct(kh), 2), "vwap_4h": sig(snap["vwap"]),
+        "price_vs_vwap_4h_pct": f["price_vs_vwap_4h_pct"], "volume_15m_vs_4h_avg": f["volume_15m_vs_4h_avg"],
+        "taker_buy_ratio_15m": f["taker_buy_ratio_15m"], "taker_buy_ratio_1h": f["taker_buy_ratio_1h"],
+        "high_24h": sig(max(float(k[2]) for k in kh[-24:])), "low_24h": sig(min(float(k[3]) for k in kh[-24:])),
+        "low_last_hour": sig(min(float(k[3]) for k in snap["candles"][-60:])),
+        "resistance_above": res, "support_below": sup,
+    }
+
+
+def multi_context(snaps, get, coins):
+    now = datetime.now(timezone.utc)
+    ctx = {"now_utc": now.strftime("%Y-%m-%d %H:%M"), "coins": {}}
+    for c in coins:
+        if c in snaps:
+            try:
+                ctx["coins"][c] = coin_summary(snaps[c], get)
+            except Exception as e:
+                ctx["coins"][c] = f"unavailable ({type(e).__name__})"
+    btc = snaps.get("BTCUSDT")
+    if btc:
+        ctx["btc"] = {k: btc["features"].get(k) for k in ("ret_1h_pct", "ret_4h_pct", "ret_24h_pct", "fear_greed_index")}
+    ctx["session"] = {"now": snaps[coins[0]]["features"]["session_utc"] if coins[0] in snaps else None}
+    return ctx
+
+
+def pick_symbol(d, holding, held_symbol, available):
+    """Basket bots: a buy must name a coin we have data for; sells and holds always refer to the held coin."""
+    d = dict(d)
+    if holding or d.get("action") != "buy":
+        d["symbol"] = held_symbol
+        return d
+    sym = str(d.get("symbol") or "").upper()
+    if sym and not sym.endswith("USDT"):
+        sym += "USDT"
+    if sym not in available:
+        return {"action": "hold", "reason": f"bad symbol {d.get('symbol')!r}: {d.get('reason', '')}"[:200]}
+    d["symbol"] = sym
     return d

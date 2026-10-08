@@ -73,5 +73,28 @@ class RangeTest(unittest.TestCase):
         self.assertEqual(trader.range_decision(dict(self.base, ret_4h_pct=-4), False)["action"], "hold")
 
 
+class BasketTest(unittest.TestCase):
+    coins = ["BTCUSDT", "SOLUSDT"]
+
+    def test_buy_needs_a_known_symbol(self):
+        import brain
+        self.assertEqual(brain.pick_symbol({"action": "buy", "symbol": "sol"}, False, "BTCUSDT", self.coins)["symbol"], "SOLUSDT")
+        self.assertEqual(brain.pick_symbol({"action": "buy", "symbol": "PEPE"}, False, "BTCUSDT", self.coins)["action"], "hold")
+        self.assertEqual(brain.pick_symbol({"action": "buy"}, False, "BTCUSDT", self.coins)["action"], "hold")
+
+    def test_sell_always_refers_to_held_coin(self):
+        import brain
+        d = brain.pick_symbol({"action": "sell", "symbol": "BTCUSDT"}, True, "SOLUSDT", self.coins)
+        self.assertEqual(d["symbol"], "SOLUSDT")
+
+    def test_rotate_picks_strongest_coin_with_volume(self):
+        def snap(sym, ret1h, vol):
+            return {"features": {"symbol": sym, "price_vs_vwap_4h_pct": 0.5, "taker_buy_ratio_15m": 0.6,
+                                 "volume_15m_vs_4h_avg": vol, "ret_15m_pct": 0.2, "ret_1h_pct": ret1h}}
+        snaps = {"A": snap("AUSDT", 1.0, 2.0), "B": snap("BUSDT", 2.0, 2.0), "C": snap("CUSDT", 5.0, 1.0)}
+        d = trader.rotate_decision(snaps, {"qty": 0, "symbol": "BTCUSDT"})
+        self.assertEqual(d["symbol"], "BUSDT")    # C is stronger but has no volume behind it
+
+
 if __name__ == "__main__":
     unittest.main()

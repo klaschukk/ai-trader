@@ -9,7 +9,9 @@ real Binance fees and pessimistic fills:
   swing  - Claude Opus as a swing trader, every 4 h, daily/4h structure, targets 3-6% (added 10-06)
   range  - mean reversion, no LLM: buys stretched dips under the 4h VWAP, sells at the VWAP (added 10-06)
   grid   - grid bot, no LLM: a lot at every 1% level down, each sold 1% higher (added 10-06, grid.py)
-  aggro  - Claude Sonnet as an always-in momentum day-trader (target only has to cover costs); added later
+  multi  - Claude Sonnet day-trading a basket of 7 coins, picks the best setup, one position at a time (10-08)
+  rotate - no LLM: buys the coin with the strongest momentum + volume, sells when it loses the VWAP (10-08)
+  (aggro, an always-in Sonnet with tight stops, ran 10-05..10-08: -7% mostly fees, retired)
   (context, prompt and discipline rules for the three: brain.py)
   rule   - fixed momentum+volume rule, no LLM
   hold   - buys once, never sells
@@ -37,22 +39,24 @@ import grid
 import live
 
 SYMBOL = "BTCUSDT"
+COINS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT"]
 START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned real stake
-START_OVERRIDE = {"opus": 1000.0}  # user's call: 100 on 10-06, 1000 on 10-07 (history scaled x10)
+START_OVERRIDE = {"opus": 1000.0, "multi": 100.0, "rotate": 100.0}  # opus: 100 on 10-06, 1000 on 10-07
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
-LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "aggro": "sonnet", "swing": "opus"}   # bot -> claude model
+LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "swing": "opus", "multi": "sonnet"}   # bot -> claude model
 LLM_EVERY_QUARTERS = {"opus": 2, "swing": 16}   # opus every 30 min, swing every 4 h (subscription limits)
 SWING_BOTS = {"swing"}
-AGGRESSIVE_BOTS = {"aggro"}  # always-in, tight stops of its own choosing
-DAYTRADE_BOTS = {"sonnet", "opus"}  # from 10-06: active day-traders, stops forced under the last-hour low
+AGGRESSIVE_BOTS = set()  # aggro retired 10-08
+MULTI_BOTS = {"multi", "rotate"}   # trade any of COINS, one position at a time
+DAYTRADE_BOTS = {"sonnet", "opus", "multi"}  # from 10-06: active day-traders, stops forced under the last-hour low
 MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
 DEFAULT_STOP_PCT = 1.5
 DAILY_LOSS_LIMIT = 0.10    # no new entries after -10% from the day's starting equity
-BOTS = [*LLM_BOTS, "range", "grid", "rule", "hold", "random"]
-GATED_BOTS = [*LLM_BOTS, "range", "grid"]   # candidates for real money; rule/hold/random are only yardsticks
+BOTS = [*LLM_BOTS, "rotate", "range", "grid", "rule", "hold", "random"]
+GATED_BOTS = [*LLM_BOTS, "rotate", "range", "grid"]   # candidates for real money; rule/hold/random are only yardsticks
 
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "data" / "trader.db"
@@ -77,12 +81,12 @@ def session_name(hour):
     return "late-us/quiet"
 
 
-def market_snapshot():
+def market_snapshot(symbol=SYMBOL):
     """Raw 1m candles plus derived features describing price, volume and order flow."""
-    k1 = get("klines", symbol=SYMBOL, interval="1m", limit=241)[:-1]   # drop unfinished candle
-    k1h = get("klines", symbol=SYMBOL, interval="1h", limit=49)[:-1]
-    book = get("depth", symbol=SYMBOL, limit=20)
-    bt = get("ticker/bookTicker", symbol=SYMBOL)
+    k1 = get("klines", symbol=symbol, interval="1m", limit=241)[:-1]   # drop unfinished candle
+    k1h = get("klines", symbol=symbol, interval="1h", limit=49)[:-1]
+    book = get("depth", symbol=symbol, limit=20)
+    bt = get("ticker/bookTicker", symbol=symbol)
 
     closes = [float(k[4]) for k in k1]
     vols = [float(k[5]) for k in k1]
@@ -112,6 +116,7 @@ def market_snapshot():
     low24 = min(float(k[3]) for k in k1h[-24:])
 
     features = {
+        "symbol": symbol,
         "price": price,
         "spread_bps": round((ask - bid) / price * 1e4, 2),
         "ret_15m_pct": ret(15),
@@ -131,12 +136,13 @@ def market_snapshot():
         "utc_hour": hour,
         "last_8h_closes_hourly": [round(float(k[4])) for k in k1h[-8:]],
     }
-    try:
-        fng = requests.get("https://api.alternative.me/fng/?limit=1", timeout=10).json()["data"][0]
-        features["fear_greed_index"] = f"{fng['value']} ({fng['value_classification']})"
-    except Exception:
-        pass  # optional context, never block a tick on it
-    return {"bid": bid, "ask": ask, "candles": k1, "features": features, "vwap": vwap}
+    if symbol == SYMBOL:
+        try:
+            fng = requests.get("https://api.alternative.me/fng/?limit=1", timeout=10).json()["data"][0]
+            features["fear_greed_index"] = f"{fng['value']} ({fng['value_classification']})"
+        except Exception:
+            pass  # optional context, never block a tick on it
+    return {"symbol": symbol, "bid": bid, "ask": ask, "candles": k1, "features": features, "vwap": vwap}
 
 
 # ---------------------------------------------------------------- storage
@@ -156,18 +162,24 @@ def db():
         action TEXT, detail TEXT, features TEXT);
     CREATE TABLE IF NOT EXISTS equity(ts INTEGER, bot TEXT, equity REAL, price REAL);
     """)
-    if "start" not in [r[1] for r in con.execute("PRAGMA table_info(bots)")]:
+    cols = [r[1] for r in con.execute("PRAGMA table_info(bots)")]
+    if "start" not in cols:
         con.execute(f"ALTER TABLE bots ADD COLUMN start REAL DEFAULT {START_CASH}")
+    if "symbol" not in cols:
+        con.execute(f"ALTER TABLE bots ADD COLUMN symbol TEXT DEFAULT '{SYMBOL}'")
+    if "symbol" not in [r[1] for r in con.execute("PRAGMA table_info(trades)")]:
+        con.execute(f"ALTER TABLE trades ADD COLUMN symbol TEXT DEFAULT '{SYMBOL}'")
     for b in BOTS:
         start = START_OVERRIDE.get(b, START_CASH)
-        con.execute("INSERT OR IGNORE INTO bots VALUES(?,?,0,0,0,0,0,'',?,0,0,?)", (b, start, start, start))
+        con.execute("INSERT OR IGNORE INTO bots(name,cash,qty,entry,stop,tp,entry_ts,day,day_equity,entries_today,"
+                    "last_tick,start,symbol) VALUES(?,?,0,0,0,0,0,'',?,0,0,?,?)", (b, start, start, start, SYMBOL))
     con.commit()   # don't hold the write lock through the slow LLM calls
     return con
 
 
 # ---------------------------------------------------------------- paper broker
 
-def buy(con, bot, ask, size, stop_pct, tp_pct, reason, now):
+def buy(con, bot, ask, size, stop_pct, tp_pct, reason, now, symbol=SYMBOL):
     spend = bot["cash"] * size
     if spend < MIN_NOTIONAL:
         spend = bot["cash"] if bot["cash"] >= MIN_NOTIONAL else 0
@@ -183,11 +195,11 @@ def buy(con, bot, ask, size, stop_pct, tp_pct, reason, now):
     tp = px * (1 + tp_pct / 100) if tp_pct else 0
     qty_total = bot["qty"] + qty
     entry_avg = (bot["entry"] * bot["qty"] + entry * qty) / qty_total
-    con.execute("UPDATE bots SET cash=?, qty=?, entry=?, stop=?, tp=?, entry_ts=?, "
+    con.execute("UPDATE bots SET cash=?, qty=?, entry=?, stop=?, tp=?, entry_ts=?, symbol=?, "
                 "entries_today=entries_today+1 WHERE name=?",
-                (cash, qty_total, entry_avg, stop, tp, now, bot["name"]))
-    con.execute("INSERT INTO trades(ts,bot,side,price,qty,fee,cash_after,pnl,reason) "
-                "VALUES(?,?,?,?,?,?,?,?,?)", (now, bot["name"], "buy", px, qty, fee, cash, 0, reason))
+                (cash, qty_total, entry_avg, stop, tp, now, symbol, bot["name"]))
+    con.execute("INSERT INTO trades(ts,bot,side,price,qty,fee,cash_after,pnl,reason,symbol) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)", (now, bot["name"], "buy", px, qty, fee, cash, 0, reason, symbol))
     return True
 
 
@@ -201,8 +213,9 @@ def sell(con, bot, px_raw, reason, now):
     pnl = gross - fee - bot["qty"] * bot["entry"]
     con.execute("UPDATE bots SET cash=?, qty=0, entry=0, stop=0, tp=0, entry_ts=0 WHERE name=?",
                 (cash, bot["name"]))
-    con.execute("INSERT INTO trades(ts,bot,side,price,qty,fee,cash_after,pnl,reason) "
-                "VALUES(?,?,?,?,?,?,?,?,?)", (now, bot["name"], "sell", px, bot["qty"], fee, cash, pnl, reason))
+    con.execute("INSERT INTO trades(ts,bot,side,price,qty,fee,cash_after,pnl,reason,symbol) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)", (now, bot["name"], "sell", px, bot["qty"], fee, cash, pnl, reason,
+                                                bot["symbol"]))
     return True
 
 
@@ -248,6 +261,23 @@ def range_decision(f, holding):
     return {"action": "hold", "reason": "no stretch"}
 
 
+def rotate_decision(snaps, bot):
+    """No-LLM multi-coin momentum: buy the strongest coin with buyers and volume behind it, exit under VWAP."""
+    if bot["qty"] > 0:
+        f = snaps[bot["symbol"]]["features"]
+        if f["price_vs_vwap_4h_pct"] < 0:
+            return {"action": "sell", "reason": f"{bot['symbol'][:-4]} lost VWAP"}
+        return {"action": "hold", "reason": f"{bot['symbol'][:-4]} trend intact"}
+    picks = [s["features"] for s in snaps.values()
+             if s["features"]["price_vs_vwap_4h_pct"] > 0 and s["features"]["taker_buy_ratio_15m"] > 0.55
+             and s["features"]["volume_15m_vs_4h_avg"] > 1.3 and s["features"]["ret_15m_pct"] > 0]
+    if not picks:
+        return {"action": "hold", "reason": "no coin with momentum + volume"}
+    f = max(picks, key=lambda x: x["ret_1h_pct"])
+    return {"action": "buy", "symbol": f["symbol"], "size": 1.0, "stop_pct": 2.0, "take_profit_pct": 3.0,
+            "reason": f"{f['symbol'][:-4]} strongest: 1h {f['ret_1h_pct']:+.2f}%, vol x{f['volume_15m_vs_4h_avg']}"}
+
+
 def random_decision(holding):
     if random.random() < 1 / 8:
         if holding:
@@ -270,35 +300,55 @@ def tick(only=None):
     quarter = utc.hour * 4 + utc.minute // 15
     llm_names = [n for n in names if n in LLM_BOTS and (only or quarter % LLM_EVERY_QUARTERS.get(n, 1) == 0)]
     con = db()
-    snap = market_snapshot()
+    snaps = {SYMBOL: market_snapshot()}
+    held = {r[0] for r in con.execute("SELECT symbol FROM bots WHERE qty > 0")}
+    for sym in (COINS if MULTI_BOTS & set(names) else []) + sorted(held):
+        if sym not in snaps:
+            try:
+                snaps[sym] = market_snapshot(sym)
+            except Exception as e:
+                print(f"{utc:%m-%d %H:%M} data   {sym} unavailable: {type(e).__name__}")
+    snap = snaps[SYMBOL]
     f = snap["features"]
     now = int(time.time())
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    def snap_of(bot):
+        return snaps.get(bot["symbol"], snap)
+
     # 1) exits and day roll for everyone, so the models see their real position
     for name in names:
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
-        check_exits(con, bot, snap["candles"], now)
+        check_exits(con, bot, snap_of(bot)["candles"], now)
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
         if bot["day"] != today:
-            eq = bot["cash"] + bot["qty"] * snap["bid"]
+            eq = bot["cash"] + bot["qty"] * snap_of(bot)["bid"]
             con.execute("UPDATE bots SET day=?, day_equity=?, entries_today=0 WHERE name=?", (today, eq, name))
     con.commit()
     bots = {n: con.execute("SELECT * FROM bots WHERE name=?", (n,)).fetchone() for n in names}
 
     # 2) all models think at the same time on the same picture of the market
     ctx = brain.market_context(snap, get, SYMBOL)
-    prompts = {n: brain.build_prompt(con, bots[n], ctx, now, MAX_ENTRIES_PER_DAY) for n in llm_names}
+    multi_ctx = brain.multi_context(snaps, get, COINS) if {"multi"} & set(llm_names) else None
+    prompts = {}
+    for n in llm_names:
+        if n in MULTI_BOTS:
+            prompts[n] = brain.build_prompt(con, bots[n], multi_ctx, now, MAX_ENTRIES_PER_DAY,
+                                            price=snap_of(bots[n])["features"]["price"])
+        else:
+            prompts[n] = brain.build_prompt(con, bots[n], ctx, now, MAX_ENTRIES_PER_DAY)
     with ThreadPoolExecutor(max(len(llm_names), 1)) as pool:
         futures = {n: pool.submit(brain.ask, LLM_BOTS[n], prompts[n],
-                                  brain.system_prompt(FEE, SLIP, n in AGGRESSIVE_BOTS, n in DAYTRADE_BOTS, n in SWING_BOTS), ROOT) for n in llm_names}
+                                  brain.system_prompt(FEE, SLIP, n in AGGRESSIVE_BOTS, n in DAYTRADE_BOTS,
+                                                      n in SWING_BOTS, n in MULTI_BOTS), ROOT) for n in llm_names}
         answers = {n: fut.result() for n, fut in futures.items()}
 
     # 3) execute
     decisions = {}
     for name in names:
         bot = bots[name]
-        eq = bot["cash"] + bot["qty"] * snap["bid"]
+        bsnap = snap_of(bot)
+        eq = bot["cash"] + bot["qty"] * bsnap["bid"]
         holding = bot["qty"] > 0
 
         if name == "hold":
@@ -310,6 +360,8 @@ def tick(only=None):
             d = random_decision(holding)
         elif name == "range":
             d = range_decision(f, holding)
+        elif name == "rotate":
+            d = rotate_decision({c: snaps[c] for c in COINS if c in snaps}, bot)
         elif name == "grid":
             def log_trade(side, px, qty, fee, cash_after, pnl, reason):
                 con.execute("INSERT INTO trades(ts,bot,side,price,qty,fee,cash_after,pnl,reason) "
@@ -321,16 +373,24 @@ def tick(only=None):
             min_rr = (brain.MIN_RR_AGGRESSIVE if name in AGGRESSIVE_BOTS
                       else brain.MIN_RR_DAYTRADE if name in DAYTRADE_BOTS else brain.MIN_RR)
             max_stop = brain.SWING_MAX_STOP_PCT if name in SWING_BOTS else MAX_STOP_PCT
-            d = brain.validate(answers[name], snap["bid"], snap["ask"], bot, FEE, SLIP, max_stop, min_rr,
-                               ctx["intraday"]["low_last_hour"] if name in DAYTRADE_BOTS else None)
+            answer = answers[name]
+            if name in MULTI_BOTS:
+                answer = brain.pick_symbol(answer, holding, bot["symbol"], [c for c in COINS if c in snaps])
+                bsnap = snaps.get(answer.get("symbol"), bsnap)
+            d = brain.validate(answer, bsnap["bid"], bsnap["ask"], bot, FEE, SLIP, max_stop, min_rr,
+                               min(float(k[3]) for k in bsnap["candles"][-60:]) if name in DAYTRADE_BOTS else None)
 
         action = d["action"]
+        if name in MULTI_BOTS and action == "buy":
+            bsnap = snaps.get(d.get("symbol"), bsnap)
         if d.get("trail_to") and holding and action == "hold":
             con.execute("UPDATE bots SET stop=? WHERE name=?", (d["trail_to"], name))
         if action == "buy":
             blocked = None
             if bot["cash"] < MIN_NOTIONAL:
                 blocked = "no cash"
+            elif name in MULTI_BOTS and holding:
+                blocked = f"already holding {bot['symbol']}"
             elif name != "hold" and bot["entries_today"] >= MAX_ENTRIES_PER_DAY:
                 blocked = "daily entry limit"
             elif name != "hold" and eq < bot["day_equity"] * (1 - DAILY_LOSS_LIMIT):
@@ -339,26 +399,30 @@ def tick(only=None):
                 d["blocked"] = blocked
                 action = "hold"
             else:
-                buy(con, bot, snap["ask"], float(d.get("size", 1.0)),
-                    d.get("stop_pct", 0), d.get("take_profit_pct", 0), d.get("reason", ""), now)
+                buy(con, bot, bsnap["ask"], float(d.get("size", 1.0)),
+                    d.get("stop_pct", 0), d.get("take_profit_pct", 0), d.get("reason", ""), now,
+                    bsnap["symbol"])
         elif action == "sell":
-            if not sell(con, bot, snap["bid"], d.get("reason", ""), now):
+            if not sell(con, bot, bsnap["bid"], d.get("reason", ""), now):
                 action = "hold"
 
         decisions[name] = d
         if not d.get("skipped"):
+            features = multi_ctx if name in MULTI_BOTS else ctx
             con.execute("INSERT INTO decisions(ts,bot,action,detail,features) VALUES(?,?,?,?,?)",
                         (now, name, action, json.dumps(d, ensure_ascii=False),
-                         json.dumps(ctx, ensure_ascii=False) if name in LLM_BOTS else None))
+                         json.dumps(features, ensure_ascii=False) if name in LLM_BOTS else None))
         bot = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
+        psnap = snap_of(bot)
         con.execute("UPDATE bots SET last_tick=? WHERE name=?", (now, name))
         con.execute("INSERT INTO equity VALUES(?,?,?,?)",
-                    (now, name, bot["cash"] + bot["qty"] * snap["bid"], f["price"]))
+                    (now, name, bot["cash"] + bot["qty"] * psnap["bid"], psnap["features"]["price"]))
         con.commit()
         setup = f"[{d['setup']}] " if d.get("setup") and d.get("setup") != "none" else ""
-        print(f"{datetime.now(timezone.utc):%m-%d %H:%M} {name:6} {action:4} {setup}{d.get('reason', '')[:90]}"
+        coin = f"{d['symbol'][:-4]} " if name in MULTI_BOTS and d.get("symbol") and action in ("buy", "sell") else ""
+        print(f"{datetime.now(timezone.utc):%m-%d %H:%M} {name:6} {action:4} {coin}{setup}{d.get('reason', '')[:90]}"
               + (f" [blocked: {d['blocked']}]" if d.get("blocked") else "")
-              + (f" [stop -> {d['trail_to']:.0f}]" if d.get("trail_to") else ""))
+              + (f" [stop -> {d['trail_to']:.4g}]" if d.get("trail_to") else ""))
 
     cfg = live.load_env()
     if cfg["LIVE_ENABLED"] == "1":
@@ -376,13 +440,15 @@ def tick(only=None):
 # ---------------------------------------------------------------- report
 
 def bot_stats(con, bid=None):
-    """Per-bot equity, return, trades, win rate, fees, max drawdown (live equity if bid given)."""
+    """Per-bot equity, return, trades, win rate, fees, max drawdown.
+    `bid`: live BTC bid, or a {symbol: bid} dict for live equity of bots holding other coins."""
+    prices = bid if isinstance(bid, dict) else ({SYMBOL: bid} if bid else {})
     rows = {}
     for name in BOTS:
         b = con.execute("SELECT * FROM bots WHERE name=?", (name,)).fetchone()
         eqs = [r[0] for r in con.execute("SELECT equity FROM equity WHERE bot=? ORDER BY ts", (name,))]
-        if bid:
-            eqs.append(b["cash"] + b["qty"] * bid)
+        if prices.get(b["symbol"]) or (b["qty"] == 0 and prices):
+            eqs.append(b["cash"] + b["qty"] * prices.get(b["symbol"], 0))
         pnls = [r[0] for r in con.execute("SELECT pnl FROM trades WHERE bot=? AND side='sell'", (name,))]
         fees = con.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE bot=?", (name,)).fetchone()[0]
         peak, dd = b["start"], 0.0
@@ -392,7 +458,7 @@ def bot_stats(con, bid=None):
         eq = eqs[-1] if eqs else b["start"]
         rows[name] = {"equity": eq, "ret": (eq / b["start"] - 1) * 100, "trades": len(pnls), "start": b["start"],
                       "wins": sum(1 for p in pnls if p > 0), "fees": fees, "dd": dd * 100,
-                      "history": eqs, "qty": b["qty"], "entry": b["entry"]}
+                      "history": eqs, "qty": b["qty"], "entry": b["entry"], "symbol": b["symbol"]}
     return rows
 
 
