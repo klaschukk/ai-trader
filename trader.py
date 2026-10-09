@@ -52,6 +52,7 @@ LLM_EVERY_QUARTERS = {"opus": 2, "swing": 16, "degen": 2}   # opus every 30 min,
 SWING_BOTS = {"swing"}
 AGGRESSIVE_BOTS = set()  # aggro retired 10-08
 MULTI_BOTS = {"multi", "rotate", "degen"}   # trade any of COINS, one position at a time
+PAUSED_BOTS = {"sonnet", "opus", "swing"}   # 10-09: paused to save the subscription limit; history kept
 PERP_BOTS = {"degen"}   # paper-only leveraged long/short (perp.py); never mirrored to real money
 MIN_RR_PERP = 1.2
 DAYTRADE_BOTS = {"sonnet", "opus", "multi"}  # from 10-06: active day-traders, stops forced under the last-hour low
@@ -360,7 +361,7 @@ def llm_errors(con, name):
 
 def tick(only=None):
     """One decision round. `only` limits it to some bots (used to start a newly added bot right away)."""
-    names = [n for n in BOTS if not only or n in only]
+    names = [n for n in BOTS if (n in only if only else n not in PAUSED_BOTS)]
     utc = datetime.now(timezone.utc)
     quarter = utc.hour * 4 + utc.minute // 15
     llm_names = [n for n in names if n in LLM_BOTS and (only or quarter % LLM_EVERY_QUARTERS.get(n, 1) == 0)]
