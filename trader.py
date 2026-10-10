@@ -11,6 +11,8 @@ real Binance fees and pessimistic fills:
   grid   - grid bot, no LLM: a lot at every 1% level down, each sold 1% higher (added 10-06, grid.py)
   multi  - Claude Sonnet day-trading a basket of 7 coins, picks the best setup, one position at a time (10-08)
   rotate - no LLM: buys the coin with the strongest momentum + volume, sells when it loses the VWAP (10-08)
+  patient- Claude Sonnet picks the strongest coin, then rotate-style exits enforced in code: stop >= 2%,
+           target >= 3%, no selling while above the 4h VWAP (10-10: does AI selection + patience beat rotate?)
   degen  - PAPER ONLY: Claude Opus on perpetual futures, long or short, leverage up to 10x, 7 coins (10-08)
   (aggro, an always-in Sonnet with tight stops, ran 10-05..10-08: -7% mostly fees, retired)
   (context, prompt and discipline rules for the three: brain.py)
@@ -43,18 +45,20 @@ import live
 SYMBOL = "BTCUSDT"
 COINS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT"]
 START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned real stake
-START_OVERRIDE = {"opus": 1000.0, "multi": 100.0, "rotate": 100.0, "degen": 100.0}  # opus: 100 on 10-06, 1000 on 10-07
+START_OVERRIDE = {"opus": 1000.0, "multi": 100.0, "rotate": 100.0, "degen": 100.0, "patient": 100.0}  # opus: 100 on 10-06, 1000 on 10-07
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
-LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "swing": "opus", "multi": "sonnet", "degen": "opus"}  # bot -> model
-LLM_EVERY_QUARTERS = {"opus": 2, "swing": 16, "degen": 2}   # opus every 30 min, swing every 4 h (subscription limits)
+LLM_BOTS = {"sonnet": "sonnet", "opus": "opus", "swing": "opus", "multi": "sonnet", "degen": "opus",
+            "patient": "sonnet"}  # bot -> model
+LLM_EVERY_QUARTERS = {"opus": 2, "swing": 16, "degen": 2, "patient": 2}   # opus every 30 min, swing every 4 h (subscription limits)
 SWING_BOTS = {"swing"}
 AGGRESSIVE_BOTS = set()  # aggro retired 10-08
-MULTI_BOTS = {"multi", "rotate", "degen"}   # trade any of COINS, one position at a time
+MULTI_BOTS = {"multi", "rotate", "degen", "patient"}   # trade any of COINS, one position at a time
 PAUSED_BOTS = {"sonnet", "opus", "swing"}   # 10-09: paused to save the subscription limit; history kept
 PERP_BOTS = {"degen"}   # paper-only leveraged long/short (perp.py); never mirrored to real money
 MIN_RR_PERP = 1.2
+PATIENT_BOTS = {"patient"}   # AI picks the coin, exits follow rotate's patience
 DAYTRADE_BOTS = {"sonnet", "opus", "multi"}  # from 10-06: active day-traders, stops forced under the last-hour low
 MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
@@ -398,7 +402,7 @@ def tick(only=None):
 
     # 2) all models think at the same time on the same picture of the market
     ctx = brain.market_context(snap, get, SYMBOL)
-    multi_ctx = brain.multi_context(snaps, get, COINS) if {"multi", "degen"} & set(llm_names) else None
+    multi_ctx = brain.multi_context(snaps, get, COINS) if MULTI_BOTS & set(llm_names) else None
     prompts = {}
     for n in llm_names:
         if n in PERP_BOTS:
@@ -411,7 +415,8 @@ def tick(only=None):
     with ThreadPoolExecutor(max(len(llm_names), 1)) as pool:
         futures = {n: pool.submit(brain.ask, LLM_BOTS[n], prompts[n],
                                   brain.system_prompt(FEE, SLIP, n in AGGRESSIVE_BOTS, n in DAYTRADE_BOTS,
-                                                      n in SWING_BOTS, n in MULTI_BOTS, n in PERP_BOTS), ROOT)
+                                                      n in SWING_BOTS, n in MULTI_BOTS, n in PERP_BOTS,
+                                                      n in PATIENT_BOTS), ROOT)
                    for n in llm_names}
         answers = {n: fut.result() for n, fut in futures.items()}
 
@@ -443,7 +448,8 @@ def tick(only=None):
             d = {"action": "hold", "reason": "not its turn", "skipped": True}
         else:
             min_rr = (brain.MIN_RR_AGGRESSIVE if name in AGGRESSIVE_BOTS
-                      else brain.MIN_RR_DAYTRADE if name in DAYTRADE_BOTS else brain.MIN_RR)
+                      else brain.MIN_RR_DAYTRADE if name in DAYTRADE_BOTS
+                      else brain.MIN_RR_PATIENT if name in PATIENT_BOTS else brain.MIN_RR)
             max_stop = brain.SWING_MAX_STOP_PCT if name in SWING_BOTS else MAX_STOP_PCT
             answer = answers[name]
             if name in PERP_BOTS:
@@ -454,6 +460,10 @@ def tick(only=None):
             if name not in PERP_BOTS:
                 d = brain.validate(answer, bsnap["bid"], bsnap["ask"], bot, FEE, SLIP, max_stop, min_rr,
                                    min(float(k[3]) for k in bsnap["candles"][-60:]) if name in DAYTRADE_BOTS else None)
+            if name in PATIENT_BOTS:
+                d = brain.patient_exits(d)
+                if d["action"] == "sell" and bsnap["features"]["price_vs_vwap_4h_pct"] >= 0:
+                    d = dict(d, action="hold", blocked="still above the 4h VWAP: let it run")
 
         action = d["action"]
         if name in PERP_BOTS:

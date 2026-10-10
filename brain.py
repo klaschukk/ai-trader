@@ -126,11 +126,32 @@ Actions: "long", "short", "close" (closes the open position), "hold" (may carry 
 For long/short include "symbol", "leverage", "size", "stop_price", "take_profit_price" in that coin's units."""
 
 
-def system_prompt(fee, slip, aggressive=False, daytrade=False, swing=False, multi=False, degen=False):
+PATIENT = """
+
+TREND-RIDER STYLE - this overrides the intraday selectivity above. Your edge is picking the STRONGEST coin
+and then leaving the trade alone. Entry: the coin with the best relative strength right now (1h and 4h returns
+versus the other coins and versus BTC), trading above its 4h VWAP with buyers and above-average volume.
+Use size 1.0 on a clear leader, 0.5 otherwise. The code sets the stop at least 2% away and the target at
+least 3% away, so give the stop_price and take_profit_price you would use at those distances or wider.
+Once in, do NOT react to 15-minute noise or a failed micro-breakout: the code ignores "sell" while the coin is
+still above its 4h VWAP. Ask to sell only when it has lost the VWAP and the 1h structure is broken. If no coin
+shows real leadership, hold cash."""
+PATIENT_MIN_STOP_PCT, PATIENT_MIN_TP_PCT, MIN_RR_PATIENT = 2.0, 3.0, 0.9
+
+
+def patient_exits(d):
+    """Give the trade room: the stop no closer than 2%, the target no closer than 3%."""
+    if d.get("action") == "buy":
+        d["stop_pct"] = max(d["stop_pct"], PATIENT_MIN_STOP_PCT)
+        d["take_profit_pct"] = max(d["take_profit_pct"], PATIENT_MIN_TP_PCT)
+    return d
+
+
+def system_prompt(fee, slip, aggressive=False, daytrade=False, swing=False, multi=False, degen=False, patient=False):
     return (SYSTEM.replace("{FEE_PCT}", f"{fee * 100:g}")
             .replace("{RT_PCT}", f"{(fee + slip) * 200 + 0.02:.2f}")) + (AGGRESSIVE if aggressive else "") \
         + (DAYTRADE if daytrade and not degen else "") + (SWING if swing else "") + (MULTI if multi else "") \
-        + (DEGEN if degen else "")
+        + (DEGEN if degen else "") + (PATIENT if patient else "")
 
 
 def sig(x, n=6):

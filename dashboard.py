@@ -24,7 +24,7 @@ import trader
 BLOCKS = " ▁▂▃▄▅▆▇█"
 SPARK = "▁▂▃▄▅▆▇█"
 BOT_COLOR = {"haiku": "bright_cyan", "sonnet": "bright_magenta", "opus": "#ff875f", "aggro": "chartreuse1", "swing": "gold1",
-             "multi": "#ff5fd7", "rotate": "#87d75f", "degen": "red1",
+             "multi": "#ff5fd7", "rotate": "#87d75f", "degen": "red1", "patient": "#5fd7ff",
              "range": "turquoise2", "grid": "#af87ff", "rule": "yellow",
              "hold": "dodger_blue1", "random": "grey62"}
 GRADIENT = ["#5f87ff", "#5fafff", "#5fd7ff", "#5fffd7", "#87ff87", "#d7ff5f", "#ffd75f", "#ff875f"]
@@ -332,6 +332,7 @@ def render(market, size):
             "[grey62]haiku sonnet opus[/] Claude, trader playbook\n"
             "[grey62]multi[/]  Sonnet, 7 coins, picks the best\n"
             "[grey62]rotate[/] strongest coin, no AI\n"
+            "[grey62]patient[/] Sonnet picks, holds like rotate\n"
             "[red1]degen[/]  Opus, long/short x10, PAPER ONLY\n"
             "[grey62]swing[/]  Opus, every 4 h, multi-day\n"
             "[grey62]range[/]  dip under VWAP -> VWAP, no AI\n"

@@ -61,6 +61,15 @@ class StructureStopTest(unittest.TestCase):
         self.assertAlmostEqual(d["stop_pct"], (1 - 85000 / (86001 * 1.0002)) * 100, places=3)
 
 
+class PatientTest(unittest.TestCase):
+    def test_exits_get_room(self):
+        d = brain.patient_exits({"action": "buy", "stop_pct": 0.6, "take_profit_pct": 1.2})
+        self.assertEqual((d["stop_pct"], d["take_profit_pct"]), (2.0, 3.0))
+        d = brain.patient_exits({"action": "buy", "stop_pct": 2.8, "take_profit_pct": 6.0})
+        self.assertEqual((d["stop_pct"], d["take_profit_pct"]), (2.8, 6.0))
+        self.assertEqual(brain.patient_exits({"action": "hold"}), {"action": "hold"})
+
+
 class IndicatorTest(unittest.TestCase):
     def kl(self, closes):
         return [[i * 60000, c, c + 10, c - 10, c, 1, 0, c, 1, 0.5] for i, c in enumerate(closes)]
