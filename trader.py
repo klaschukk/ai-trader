@@ -22,6 +22,7 @@ real Binance fees and pessimistic fills:
 
 Usage:  trader.py tick [bot...]   (every 15 min from cron; with names: only those bots, e.g. a new one)
         trader.py report    (stats + go/no-go check)
+        trader.py analyze   (where each bot's result comes from: edge vs fees, win/loss sizes, exits)
         trader.py live check|status|panic|reset   (real-money mirror, see live.py)
         ./watch             (live dashboard, see dashboard.py)
 """
@@ -599,4 +600,6 @@ if __name__ == "__main__":
     if cmd == "live":
         live.cli(db(), sys.argv[2:])
     else:
-        {"tick": lambda: tick(set(sys.argv[2:]) or None), "report": report}.get(cmd, lambda: print(__doc__))()
+        import analysis
+        {"tick": lambda: tick(set(sys.argv[2:]) or None), "report": report,
+         "analyze": lambda: analysis.text_report(db())}.get(cmd, lambda: print(__doc__))()
