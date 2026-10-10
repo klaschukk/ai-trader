@@ -96,5 +96,48 @@ class BasketTest(unittest.TestCase):
         self.assertEqual(d["symbol"], "BUSDT")    # C is stronger but has no volume behind it
 
 
+class TrendTest(unittest.TestCase):
+    """unproven: BTC daily trend filter, no LLM."""
+
+    def closes(self, last, base=100.0):
+        return [base] * (trader.TREND_DAYS - 1) + [last]
+
+    def test_buys_above_the_average_without_stop_or_target(self):
+        d = trader.trend_decision(self.closes(110), False)
+        self.assertEqual((d["action"], d["size"], d["stop_pct"], d["take_profit_pct"]), ("buy", 1.0, 0, 0))
+
+    def test_stays_in_cash_below_the_average(self):
+        self.assertEqual(trader.trend_decision(self.closes(90), False)["action"], "hold")
+
+    def test_sells_only_when_the_close_is_under_the_average(self):
+        self.assertEqual(trader.trend_decision(self.closes(90), True)["action"], "sell")
+        self.assertEqual(trader.trend_decision(self.closes(110), True)["action"], "hold")
+        self.assertEqual(trader.trend_decision([100.0] * trader.TREND_DAYS, True)["action"], "hold")   # equal: no trade
+
+    def test_only_the_last_trend_days_closes_count(self):
+        old_spike = [10_000.0] * 50 + self.closes(110)
+        self.assertEqual(trader.trend_decision(old_spike, False)["action"], "buy")
+
+    def test_no_data_means_no_trade(self):
+        for closes in (None, [], [100.0] * (trader.TREND_DAYS - 1)):
+            self.assertEqual(trader.trend_decision(closes, True)["action"], "hold")
+
+    def test_daily_closes_drop_the_forming_candle(self):
+        rows = [[i, "0", "0", "0", str(100 + i)] for i in range(trader.TREND_DAYS + 1)]
+        real, trader.get = trader.get, lambda path, **kw: rows
+        try:
+            c = trader.daily_closes()
+        finally:
+            trader.get = real
+        self.assertEqual((len(c), c[-1]), (trader.TREND_DAYS, 100.0 + trader.TREND_DAYS - 1))
+
+    def test_registered_as_unproven_and_never_a_real_money_candidate(self):
+        self.assertIn("unproven", trader.BOTS)
+        self.assertIn("unproven", trader.UNPROVEN_BOTS)
+        self.assertNotIn("unproven", trader.GATED_BOTS)
+        self.assertNotIn("unproven", trader.LLM_BOTS)          # must never spend the subscription limit
+        self.assertEqual(trader.START_OVERRIDE["unproven"], 100.0)
+
+
 if __name__ == "__main__":
     unittest.main()

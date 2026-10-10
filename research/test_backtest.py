@@ -146,6 +146,14 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(cut["trades"], [t for t in full["trades"] if t["out"] < 250][:len(cut["trades"])])
         np.testing.assert_allclose(cut["eq"], full["eq"][:250])
 
+    def test_delisted_coin_is_sold_at_its_last_close(self):
+        bars = flat(2) + [(100, 100, 100, 100), (100, 100, 80, 80), (NAN, NAN, NAN, NAN), (NAN, NAN, NAN, NAN)]
+        r = bt.run(market(bars), sig(6, 1))
+        t = r["trades"][0]
+        self.assertEqual((t["why"], t["out"], t["exit"]), ("delisted", 4, 80.0))
+        self.assertEqual(r["open"], [])
+        self.assertAlmostEqual(r["eq"][-1], RT * 0.8, places=9)
+
     def test_stats_window(self):
         bars = flat(2) + [(100, 100, 100, 100), (100, 120, 100, 120), (120, 120, 120, 120)]
         r = bt.run(market(bars), sig(5, 1))
@@ -185,6 +193,95 @@ class RotateRuleTest(unittest.TestCase):
                 held = trader.rotate_decision(snaps, {"qty": 1, "symbol": s})
                 self.assertEqual(held["action"] == "sell", bool(sg["exit_sig"][k, i]))
         self.assertGreater(buys, 10)
+
+
+class TrendRuleTest(unittest.TestCase):
+    """The live bot's daily rule must trade exactly where the backtested D1 rule does."""
+
+    def test_same_decisions_as_the_backtested_rule(self):
+        rng = np.random.default_rng(5)
+        n = 600
+        c = 100 * np.exp(np.cumsum(rng.normal(0, 0.03, n)))[None]
+        m = bt.Market(["BTCUSDT"], np.arange(n) * 86_400_000, o=c, h=c, l=c, c=c, v=c * 0 + 1, qv=c, tb=c * 0)
+        sg = st.d_trend_btc(m, trader.TREND_DAYS)
+        seen = set()
+        for i in range(n):
+            closes = c[0, :i + 1].tolist()
+            flat_d, held_d = trader.trend_decision(closes, False), trader.trend_decision(closes, True)
+            self.assertEqual(flat_d["action"] == "buy", bool(np.isfinite(sg["score"][0, i])), i)
+            self.assertEqual(held_d["action"] == "sell", bool(sg["exit_sig"][0, i]), i)
+            seen |= {flat_d["action"], held_d["action"]}
+        self.assertEqual(seen, {"buy", "sell", "hold"})
+
+
+def random_market(n, n_sym, step_ms, seed=11, late=0):
+    """Random walk candles; the last `late` symbols start trading 80 bars in, the very last one is delisted early."""
+    rng = np.random.default_rng(seed)
+    c = 100 * np.exp(np.cumsum(rng.normal(0, 0.02, (n_sym, n)), axis=1))
+    o = np.concatenate((c[:, :1], c[:, :-1]), axis=1)
+    v = rng.uniform(1, 5, (n_sym, n)) * np.arange(1, n_sym + 1)[:, None]
+    a = {"o": o, "h": np.maximum(o, c) * 1.01, "l": np.minimum(o, c) * 0.99, "c": c, "v": v, "qv": c * v, "tb": v / 2}
+    for x in a.values():
+        if late:
+            x[-late:, :80] = NAN
+            x[-1, n - 60:] = NAN
+    syms = ["BTCUSDT"] + [f"C{i:02d}USDT" for i in range(1, n_sym)]
+    return bt.Market(syms, np.arange(n) * step_ms, **a)
+
+
+class NoLookAheadTest(unittest.TestCase):
+    """Every signal array built on the first n bars must equal the first n bars of the array built on all."""
+
+    def check(self, m, build, n_cut):
+        full, cut = build(m), build(m.cut(n_cut))
+        for key in ("score", "exit_sig", "stop", "trail"):
+            if isinstance(full.get(key), np.ndarray):
+                np.testing.assert_array_equal(cut[key], full[key][:, :n_cut], err_msg=key)
+        self.assertTrue(np.isfinite(full["score"]).any(), "the rule never fires on the test data")
+
+    def test_hourly_families(self):
+        m = random_market(1500, 6, 3_600_000)
+        mask = st.liquid(m, 4, 5)
+        for build in (lambda x: st.rs_rotation(x, 72, 24, mask=st.liquid(x, 4, 5), btc=200),
+                      lambda x: st.tsmom(x, 72, 200, btc=200),
+                      lambda x: st.donchian(x, 72, "mid", btc=200),
+                      lambda x: st.donchian(x, 72, "half"),
+                      lambda x: st.donchian(x, 24, "atr", k=2.0, m=3.0),
+                      lambda x: st.rsi_dip(x, 30, 55, 2.0, span=200)):
+            self.check(m, build, 1100)
+        self.assertEqual(mask.shape, m.c.shape)
+
+    def test_daily_families(self):
+        m = random_market(700, 30, 86_400_000, late=5)
+        for build in (lambda x: st.d_trend_btc(x, 100),
+                      lambda x: st.d_trend_basket(x, 3, 50),
+                      lambda x: st.d_rotation(x, 28, 7, 3, 100),
+                      lambda x: st.d_donchian(x, 55, "mid", 3, 200),
+                      lambda x: st.d_donchian(x, 20, "half", 1, 0)):
+            self.check(m, build, 500)
+
+    def test_daily_universe_is_point_in_time(self):
+        m = random_market(700, 30, 86_400_000, late=5)
+        mask, rank = st.liquid_daily(m)
+        self.assertFalse(mask[-5:, :80 + 59].any())            # a new coin needs 60 days of candles first
+        self.assertFalse(mask[-1, 700 - 60:].any())            # a delisted coin drops out
+        self.assertTrue((mask.sum(0)[200:] == 20).all())
+        self.assertTrue(mask[-2, 300:].all())                  # volume grows with the index: late coins are top
+        flat_peg = random_market(700, 30, 86_400_000)
+        for k in ("o", "h", "l", "c"):
+            getattr(flat_peg, k)[29] = 1.0                     # the highest-volume coin is pegged to 1.00
+        self.assertFalse(st.liquid_daily(flat_peg)[0][29].any())
+
+    def test_trend_btc_holds_only_above_the_average(self):
+        n = 300
+        c = np.concatenate((np.linspace(100, 200, 150), np.linspace(200, 80, 150)))[None]
+        m = bt.Market(["BTCUSDT"], np.arange(n) * 86_400_000, o=c, h=c, l=c, c=c, v=c * 0 + 1, qv=c, tb=c * 0)
+        r = bt.run(m, **st.d_trend_btc(m, 50))
+        self.assertEqual(len(r["trades"]), 1)
+        t = r["trades"][0]
+        self.assertEqual(t["in"], 50)                          # first bar after 50 closes exist
+        self.assertTrue(150 < t["out"] < 185)                  # sold on the way down, long before the bottom
+        self.assertEqual(r["open"], [])
 
 
 if __name__ == "__main__":

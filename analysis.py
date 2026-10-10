@@ -68,7 +68,8 @@ def bot_analysis(con, prices=None):
             "avg_hours": sum(t["hours"] for t in rts) / len(rts) if rts else None,
             "in_market_pct": min(100.0, in_market / max(now - first, 1) * 100),
             "max_dd": st["dd"], "exits": exits, "days": (now - first) / 86400,
-            "kind": ("AI" if name in trader.LLM_BOTS else "baseline" if name in ("hold", "random", "rule") else "rules"),
+            "kind": ("AI" if name in trader.LLM_BOTS else "baseline" if name in ("hold", "random", "rule")
+                     else "trend" if name in trader.UNPROVEN_BOTS else "rules"),
             "paused": name in trader.PAUSED_BOTS, "paper_only": name in trader.PERP_BOTS,
         })
     return sorted(rows, key=lambda r: -r["net_pct"])

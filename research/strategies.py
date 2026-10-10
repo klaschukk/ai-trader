@@ -178,3 +178,72 @@ def rsi_dip(mkt, low, high, k, span=800, slots=1, mask=None, btc=0):
     a = memo(mkt, ("atr", 14), lambda: atr(mkt, 14))
     return {"score": nan_where((r < low) & (mkt.c > e) & gate(mkt, mask, btc), -r), "exit_sig": r > high,
             "stop": k * a / mkt.c, "slots": slots}
+
+
+# ---- phase 2: daily candles, every USDT pair ever listed ----
+
+def sma(x, w):
+    return rsum(x, w) / w
+
+
+def liquid_daily(mkt, top=20, days=30, min_hist=60, peg=0.03):
+    """Point-in-time daily universe: top `top` by quote volume over the previous `days`, among coins with
+    `min_hist` days of candles whose 30-day price range is wider than `peg` (drops dollar-pegged tokens)."""
+    def fn():
+        liq = rsum(mkt.qv, days)
+        rng = rmax(mkt.h, 30) / rmin(mkt.l, 30) - 1
+        ok = np.isfinite(liq) & np.isfinite(rsum(mkt.c, min_hist)) & (rng > peg)
+        x = np.where(ok, liq, -np.inf)
+        rank = (-x).argsort(0, kind="stable").argsort(0, kind="stable")
+        return (rank < top) & ok, np.where(ok, rank, 10 ** 6)
+    return memo(mkt, ("liquid_daily", top, days, min_hist, peg), fn)
+
+
+def regime(mkt, m):
+    """[1, bar]: BTC closed above its m-day average (m = 0: always on)."""
+    if not m:
+        return np.ones((1, mkt.n), dtype=bool)
+    b = mkt.symbols.index("BTCUSDT")
+    return (mkt.c[b] > memo(mkt, ("sma", m), lambda: sma(mkt.c, m))[b])[None, :]
+
+
+def d_trend_btc(mkt, n):
+    """D1: hold BTC while it closes above its n-day average."""
+    b = mkt.symbols.index("BTCUSDT")
+    av = memo(mkt, ("sma", n), lambda: sma(mkt.c, n))
+    score = np.full(mkt.c.shape, np.nan)
+    score[b] = np.where(mkt.c[b] > av[b], 1.0, np.nan)
+    return {"score": score, "exit_sig": mkt.c < av}
+
+
+def d_trend_basket(mkt, k, n):
+    """D2: the k most liquid coins, each held while it closes above its own n-day average."""
+    _, rank = liquid_daily(mkt)
+    av = memo(mkt, ("sma", n), lambda: sma(mkt.c, n))
+    major = rank < k
+    return {"score": nan_where(major & (mkt.c > av), -rank.astype(float)), "exit_sig": (mkt.c < av) | ~major,
+            "slots": k}
+
+
+def d_rotation(mkt, look, every, k, m):
+    """D3: every `every` days hold the k coins with the best `look`-day return (> 0) out of the top 20,
+    and only buy while BTC is above its m-day average."""
+    mask, _ = liquid_daily(mkt)
+    r = memo(mkt, ("ret", look), lambda: ret(mkt.c, look))
+    reb = ((mkt.t // 86_400_000) % every == every - 1)[None, :]
+    score = nan_where((r > 0) & reb & mask & regime(mkt, m), r)
+    return {"score": score, "exit_sig": reb & ~top_k(score, k), "slots": k}
+
+
+def d_donchian(mkt, n, exit_kind, k, m):
+    """D4: close above the n-day high (top-20 coins, BTC regime on); out under the channel middle or the
+    n/2-day low, or when the coin leaves the top 20."""
+    mask, _ = liquid_daily(mkt)
+    up = memo(mkt, ("up", n), lambda: shift(rmax(mkt.h, n), 1))
+    r = memo(mkt, ("ret", n), lambda: ret(mkt.c, n))
+    if exit_kind == "mid":
+        line = (up + memo(mkt, ("lo", n), lambda: shift(rmin(mkt.l, n), 1))) / 2
+    else:
+        line = memo(mkt, ("lo", n // 2), lambda: shift(rmin(mkt.l, n // 2), 1))
+    return {"score": nan_where((mkt.c > up) & mask & regime(mkt, m), r), "exit_sig": (mkt.c < line) | ~mask,
+            "slots": k}

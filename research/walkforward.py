@@ -28,12 +28,12 @@ MIN_FIT_TRADES = 3
 SIDE = bt.FEE + bt.SLIP
 
 
-def folds(t_end):
+def folds(t_end, n=N_FOLDS, fit_days=FIT_DAYS, test_days=TEST_DAYS):
     """[(fit_start, test_start, test_end)] in ms; the last test window ends at t_end."""
     out = []
-    for k in range(N_FOLDS):
-        b = t_end - (N_FOLDS - 1 - k) * TEST_DAYS * DAY
-        out.append((b - (TEST_DAYS + FIT_DAYS) * DAY, b - TEST_DAYS * DAY, b))
+    for k in range(n):
+        b = t_end - (n - 1 - k) * test_days * DAY
+        out.append((b - (test_days + fit_days) * DAY, b - test_days * DAY, b))
     return out
 
 
@@ -71,13 +71,13 @@ def window(res, mkt, t0, t1):
     return bt.stats(res, bar(mkt, t0), bar(mkt, t1))
 
 
-def walk(mkt, results, params, fl):
+def walk(mkt, results, params, fl, min_fit_trades=MIN_FIT_TRADES):
     """Stitch the out-of-sample windows of one family. Returns the summary and the per-fold rows."""
     eq, rows, prev, total_trades = [1.0], [], None, 0
     for fit0, test0, test1 in fl:
         fit = [window(r, mkt, fit0, test0) for r in results]
-        best = max(range(len(results)), key=lambda i: fit[i]["ret"] if fit[i]["trades"] >= MIN_FIT_TRADES else -9)
-        pick = best if fit[best]["trades"] >= MIN_FIT_TRADES and fit[best]["ret"] > 0 else None
+        best = max(range(len(results)), key=lambda i: fit[i]["ret"] if fit[i]["trades"] >= min_fit_trades else -9)
+        pick = best if fit[best]["trades"] >= min_fit_trades and fit[best]["ret"] > 0 else None
         a, b = bar(mkt, test0), bar(mkt, test1)
         cost = 1.0
         if pick != prev:
@@ -101,7 +101,7 @@ def walk(mkt, results, params, fl):
     e = np.array(eq)
     return {"ret": float(e[-1] - 1), "maxdd": float(np.max(1 - e / np.maximum.accumulate(e))),
             "trades": total_trades, "pos_folds": sum(1 for r in rows if r["test"] > 0),
-            "cash_folds": sum(1 for r in rows if r["pick"] is None)}, rows
+            "cash_folds": sum(1 for r in rows if r["pick"] is None), "eq": e.tolist()}, rows
 
 
 def spread(mkt, results, fl):
@@ -114,13 +114,15 @@ def spread(mkt, results, fl):
 def benchmark(res, mkt, fl):
     per = [window(res, mkt, t0, t1) for _, t0, t1 in fl]
     whole = window(res, mkt, fl[0][1], fl[-1][2])
+    a, b = bar(mkt, fl[0][1]), bar(mkt, fl[-1][2])
     return {"ret": whole["ret"], "maxdd": whole["maxdd"], "trades": whole["trades"],
-            "pos_folds": sum(1 for p in per if p["ret"] > 0), "folds": [p["ret"] for p in per]}
+            "pos_folds": sum(1 for p in per if p["ret"] > 0), "folds": [p["ret"] for p in per],
+            "eq": (res["eq"][a - 1:b] / res["eq"][a - 1]).tolist()}
 
 
 def line(name, s, extra=""):
     return (f"{name:34s} {s['ret'] * 100:+8.1f}%  просадка {s['maxdd'] * 100:5.1f}%  сделок {s['trades']:4d}  "
-            f"отрезков в плюсе {s['pos_folds']:2d}/{N_FOLDS}{extra}")
+            f"отрезков в плюсе {s['pos_folds']:2d}/{s.get('n_folds', N_FOLDS)}{extra}")
 
 
 def main():

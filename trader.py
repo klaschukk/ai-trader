@@ -13,6 +13,10 @@ real Binance fees and pessimistic fills:
   rotate - no LLM: buys the coin with the strongest momentum + volume, sells when it loses the VWAP (10-08)
   patient- Claude Sonnet picks the strongest coin, then rotate-style exits enforced in code: stop >= 2%,
            target >= 3%, no selling while above the 4h VWAP (10-10: does AI selection + patience beat rotate?)
+  unproven - no LLM, daily: holds BTC while its last daily close is above the average of the last 100 closes,
+           else cash (10-10). NOT VALIDATED: the only rule family that stayed positive in the 7-year
+           backtest, but it failed the gate (drawdown 40-65%, not better than holding BTC once parameters
+           are re-picked, 2025-26 negative). Observation only, never a real-money candidate. research/REPORT.md
   degen  - PAPER ONLY: Claude Opus on perpetual futures, long or short, leverage up to 10x, 7 coins (10-08)
   (aggro, an always-in Sonnet with tight stops, ran 10-05..10-08: -7% mostly fees, retired)
   (context, prompt and discipline rules for the three: brain.py)
@@ -46,7 +50,7 @@ import live
 SYMBOL = "BTCUSDT"
 COINS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT"]
 START_CASH = 20.0          # paper balance in USDT (~EUR), mirrors the planned real stake
-START_OVERRIDE = {"opus": 1000.0, "multi": 100.0, "rotate": 100.0, "degen": 100.0, "patient": 100.0}  # opus: 100 on 10-06, 1000 on 10-07
+START_OVERRIDE = {"opus": 1000.0, "multi": 100.0, "rotate": 100.0, "degen": 100.0, "patient": 100.0, "unproven": 100.0}  # opus: 100 on 10-06, 1000 on 10-07
 FEE = 0.0025               # taker fee per side at EU-licensed exchanges we could really use (Binance left the EU in 07/2026)
 SLIP = 0.0002              # extra slippage on top of bid/ask
 MIN_NOTIONAL = 5.0         # Binance minimum order size in USDT
@@ -65,7 +69,9 @@ MAX_ENTRIES_PER_DAY = 8    # code-enforced limits the LLM cannot override
 MAX_STOP_PCT = 3.0
 DEFAULT_STOP_PCT = 1.5
 DAILY_LOSS_LIMIT = 0.10    # no new entries after -10% from the day's starting equity
-BOTS = [*LLM_BOTS, "rotate", "range", "grid", "rule", "hold", "random"]
+UNPROVEN_BOTS = {"unproven"}   # failed the research validation gate; shown for observation, never in GATED_BOTS
+TREND_DAYS = 100           # unproven: number of daily BTC closes in its average
+BOTS = [*LLM_BOTS, "rotate", "unproven", "range", "grid", "rule", "hold", "random"]
 GATED_BOTS = [*[b for b in LLM_BOTS if b not in PERP_BOTS], "rotate", "range", "grid"]   # candidates for real money; rule/hold/random are only yardsticks
 
 ROOT = Path(__file__).resolve().parent
@@ -288,6 +294,25 @@ def rotate_decision(snaps, bot):
             "reason": f"{f['symbol'][:-4]} strongest: 1h {f['ret_1h_pct']:+.2f}%, vol x{f['volume_15m_vs_4h_avg']}"}
 
 
+def daily_closes(symbol=SYMBOL, days=TREND_DAYS):
+    """Closes of the last `days` finished daily candles (the one still forming is dropped)."""
+    return [float(k[4]) for k in get("klines", symbol=symbol, interval="1d", limit=days + 1)[:-1]]
+
+
+def trend_decision(closes, holding):
+    """No LLM, daily trend filter: in BTC while the last finished daily close is above the average of the
+    last TREND_DAYS closes, in cash below it. No stop, no target: the average is the only exit."""
+    if not closes or len(closes) < TREND_DAYS:
+        return {"action": "hold", "reason": "no daily history"}
+    last, avg = closes[-1], sum(closes[-TREND_DAYS:]) / TREND_DAYS
+    where = f"daily close {last:.0f} vs {TREND_DAYS}d average {avg:.0f}"
+    if holding:
+        return {"action": "sell" if last < avg else "hold", "reason": where}
+    if last > avg:
+        return {"action": "buy", "size": 1.0, "stop_pct": 0, "take_profit_pct": 0, "reason": where}
+    return {"action": "hold", "reason": where}
+
+
 def random_decision(holding):
     if random.random() < 1 / 8:
         if holding:
@@ -384,6 +409,13 @@ def tick(only=None):
     now = int(time.time())
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    daily = None
+    if "unproven" in names:
+        try:
+            daily = daily_closes()
+        except Exception as e:
+            print(f"{utc:%m-%d %H:%M} data   daily candles unavailable: {type(e).__name__}")
+
     def snap_of(bot):
         return snaps.get(bot["symbol"], snap)
 
@@ -440,6 +472,8 @@ def tick(only=None):
             d = range_decision(f, holding)
         elif name == "rotate":
             d = rotate_decision({c: snaps[c] for c in COINS if c in snaps}, bot)
+        elif name == "unproven":
+            d = trend_decision(daily, holding)
         elif name == "grid":
             def log_trade(side, px, qty, fee, cash_after, pnl, reason):
                 con.execute("INSERT INTO trades(ts,bot,side,price,qty,fee,cash_after,pnl,reason) "

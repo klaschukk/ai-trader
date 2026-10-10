@@ -7,6 +7,7 @@ Rules of the simulation, all pessimistic where a candle is ambiguous:
     a gap through the target still fills at the target;
   - every side pays fee + slippage like trader.buy/trader.sell: a round trip costs ~0.54%;
   - a trailing stop moves only up and only from the next bar on;
+  - a coin whose candles stop (delisted) is sold at its last close on the first missing bar;
   - limit entry (maker): the order rests at the signal close and fills only if the next bar trades
     strictly below it; otherwise there is no trade. No target is credited on the fill bar.
 Signals are plain arrays [symbol, bar] computed by strategies.py from data up to and including that bar.
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data" / "research"
 FEE = 0.0025      # same as trader.FEE / trader.SLIP (checked in test_backtest.py)
 SLIP = 0.0002
-STEP_MS = {"1h": 3_600_000, "15m": 900_000}
+STEP_MS = {"1h": 3_600_000, "15m": 900_000, "1d": 86_400_000}
 FIELDS = ("o", "h", "l", "c", "v", "qv", "tb")
 
 
@@ -145,6 +146,8 @@ def run(mkt, score, exit_sig=None, stop=0.0, tp=0.0, trail=None, slots=1,
                             d = TR[s][j]
                             if d == d and p[5] - d > p[3]:
                                 p[3] = p[5] - d
+                else:                       # the coin has no candle any more (delisted): out at the last price
+                    close(k_, j, p[8], "delisted")
             total += cash[k_] if pos[k_] is None else pos[k_][1] * pos[k_][8]
         eq[j] = total
         held_frac[j] = (slots - pos.count(None)) / slots

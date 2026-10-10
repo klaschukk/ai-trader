@@ -28,7 +28,7 @@ import trader
 BLOCKS = " ▁▂▃▄▅▆▇█"
 SPARK = "▁▂▃▄▅▆▇█"
 BOT_COLOR = {"sonnet": "bright_magenta", "opus": "#ff875f", "swing": "gold1", "multi": "#ff5fd7",
-             "patient": "#5fd7ff", "degen": "red1", "rotate": "#87d75f", "range": "turquoise2", "grid": "#af87ff",
+             "patient": "#5fd7ff", "degen": "red1", "rotate": "#87d75f", "unproven": "#d7af87", "range": "turquoise2", "grid": "#af87ff",
              "rule": "yellow", "hold": "dodger_blue1", "random": "grey62", "haiku": "bright_cyan",
              "aggro": "chartreuse1"}
 GRADIENT = ["#5f87ff", "#5fafff", "#5fd7ff", "#5fffd7", "#87ff87", "#d7ff5f", "#ffd75f", "#ff875f"]
