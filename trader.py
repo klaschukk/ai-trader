@@ -60,7 +60,9 @@ LLM_EVERY_QUARTERS = {"opus": 2, "swing": 16, "degen": 2, "patient": 2}   # opus
 SWING_BOTS = {"swing"}
 AGGRESSIVE_BOTS = set()  # aggro retired 10-08
 MULTI_BOTS = {"multi", "rotate", "degen", "patient"}   # trade any of COINS, one position at a time
-PAUSED_BOTS = {"sonnet", "opus", "swing"}   # 10-09: paused to save the subscription limit; history kept
+# All AI bots are off: sonnet/opus/swing since 10-09 (subscription limit), multi/degen/patient since 10-10
+# (experiment closed: no edge found, see research/REPORT.md). History is kept; rule bots keep running for free.
+PAUSED_BOTS = {"sonnet", "opus", "swing", "multi", "degen", "patient"}
 PERP_BOTS = {"degen"}   # paper-only leveraged long/short (perp.py); never mirrored to real money
 MIN_RR_PERP = 1.2
 PATIENT_BOTS = {"patient"}   # AI picks the coin, exits follow rotate's patience

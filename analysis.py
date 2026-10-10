@@ -106,11 +106,11 @@ def text_report(con):
 
     def f(v, spec="+.2f", unit="%"):
         return "-" if v is None else format(v, spec) + unit
-    print(f"{'bot':8}{'type':9}{'net':>8}{'gross':>8}{'fees':>7}{'trades':>7}{'win':>6}{'avg win':>9}{'avg loss':>9}"
+    print(f"{'bot':9}{'type':9}{'net':>8}{'gross':>8}{'fees':>7}{'trades':>7}{'win':>6}{'avg win':>9}{'avg loss':>9}"
           f"{'per trade':>10}{'in mkt':>7}{'maxDD':>7}  exits")
     for r in rows:
         tag = " (paused)" if r["paused"] else " (paper only)" if r["paper_only"] else ""
-        print(f"{r['bot']:8}{r['kind']:9}{f(r['net_pct']):>8}{f(r['gross_pct']):>8}{f(r['fees_pct'], '.2f'):>7}"
+        print(f"{r['bot']:9}{r['kind']:9}{f(r['net_pct']):>8}{f(r['gross_pct']):>8}{f(r['fees_pct'], '.2f'):>7}"
               f"{r['trades']:>7}{f(r['win_rate'], '.0f'):>6}{f(r['avg_win']):>9}{f(r['avg_loss']):>9}"
               f"{f(r['expectancy'], '+.3f'):>10}{f(r['in_market_pct'], '.0f'):>7}{f(r['max_dd'], '.1f'):>7}  "
               + " ".join(f"{k}:{v}" for k, v in r["exits"].items()) + tag)
